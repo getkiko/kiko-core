@@ -44,10 +44,15 @@ var defaultPacketSniffers = []sniff.PacketSniffer{
 // Deprecated: use RouteConnectionEx instead.
 func (r *Router) RouteConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext) error {
 	done := make(chan any)
-	err := r.routeConnection(ctx, conn, metadata, N.OnceClose(func(it error) {
+	onClose, err := r.trackInboundConnection(ctx, metadata, conn, N.OnceClose(func(it error) {
 		close(done)
 	}))
 	if err != nil {
+		return err
+	}
+	err = r.routeConnection(ctx, conn, metadata, onClose)
+	if err != nil {
+		onClose(err)
 		return err
 	}
 	select {
@@ -58,7 +63,7 @@ func (r *Router) RouteConnection(ctx context.Context, conn net.Conn, metadata ad
 }
 
 func (r *Router) RouteConnectionEx(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
-	trackedClose, err := r.trackInboundConnection(metadata, conn, onClose)
+	trackedClose, err := r.trackInboundConnection(ctx, metadata, conn, onClose)
 	if err == nil {
 		err = r.routeConnection(ctx, conn, metadata, trackedClose)
 	}
@@ -75,12 +80,13 @@ func (r *Router) RouteConnectionEx(ctx context.Context, conn net.Conn, metadata 
 // trackInboundConnection records conn with the inbound manager, which closes
 // it when a live apply removes the inbound that accepted it. The returned
 // close handler, which the connection must end with, stops tracking it. On
-// error onClose is returned unchanged.
-func (r *Router) trackInboundConnection(metadata adapter.InboundContext, conn io.Closer, onClose N.CloseHandlerFunc) (N.CloseHandlerFunc, error) {
-	if metadata.Inbound == "" || metadata.Internal || r.inbound == nil {
+// error onClose is returned unchanged. TUN, which a live apply does not
+// remove, is not tracked.
+func (r *Router) trackInboundConnection(ctx context.Context, metadata adapter.InboundContext, conn io.Closer, onClose N.CloseHandlerFunc) (N.CloseHandlerFunc, error) {
+	if metadata.Inbound == "" || metadata.Internal || metadata.InboundType == C.TypeTun || r.inbound == nil {
 		return onClose, nil
 	}
-	untrack, err := r.inbound.TrackConnection(metadata.Inbound, conn)
+	untrack, err := r.inbound.TrackConnection(ctx, metadata.Inbound, conn)
 	if err != nil {
 		return onClose, err
 	}
@@ -290,10 +296,16 @@ func registerInterrupt(chain []adapter.Outbound, closer io.Closer, onClose N.Clo
 
 func (r *Router) RoutePacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext) error {
 	done := make(chan any)
-	err := r.routePacketConnection(ctx, conn, metadata, N.OnceClose(func(it error) {
+	onClose, err := r.trackInboundConnection(ctx, metadata, conn, N.OnceClose(func(it error) {
 		close(done)
 	}))
 	if err != nil {
+		conn.Close()
+		return err
+	}
+	err = r.routePacketConnection(ctx, conn, metadata, onClose)
+	if err != nil {
+		onClose(err)
 		conn.Close()
 		if E.IsClosedOrCanceled(err) || R.IsRejected(err) {
 			r.logger.DebugContext(ctx, "connection closed: ", err)
@@ -309,7 +321,7 @@ func (r *Router) RoutePacketConnection(ctx context.Context, conn N.PacketConn, m
 }
 
 func (r *Router) RoutePacketConnectionEx(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
-	trackedClose, err := r.trackInboundConnection(metadata, conn, onClose)
+	trackedClose, err := r.trackInboundConnection(ctx, metadata, conn, onClose)
 	if err == nil {
 		err = r.routePacketConnection(ctx, conn, metadata, trackedClose)
 	}

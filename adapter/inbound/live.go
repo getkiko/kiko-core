@@ -3,7 +3,6 @@ package inbound
 import (
 	"context"
 	"os"
-	"slices"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/log"
@@ -14,23 +13,26 @@ import (
 // Start closes the inbounds that go and starts the new ones; connections a
 // new inbound accepts wait in TrackConnection until Commit, so that they are
 // routed by the rules applied together with the inbound. Discard closes the
-// new inbounds; the closed ones stay closed.
+// new inbounds and refuses their connections; the closed ones stay closed.
 type Staging struct {
 	manager   *Manager
 	logger    log.ContextLogger
+	order     []string
 	removed   []string
 	closed    []string
-	staged    []adapter.Inbound
+	staged    []*instance
 	stagedTag map[string]bool
 	finished  chan struct{}
-	committed bool
 	done      bool
 }
 
-func (m *Manager) NewStaging(logger log.ContextLogger) *Staging {
+// NewStaging returns a staging whose Commit orders the inbounds by order,
+// the tags of the configuration being applied.
+func (m *Manager) NewStaging(logger log.ContextLogger, order []string) *Staging {
 	return &Staging{
 		manager:   m,
 		logger:    logger,
+		order:     order,
 		stagedTag: make(map[string]bool),
 		finished:  make(chan struct{}),
 	}
@@ -43,11 +45,13 @@ func (s *Staging) Create(ctx context.Context, router adapter.Router, logger log.
 	if s.stagedTag[tag] {
 		return E.New("duplicate inbound tag: ", tag)
 	}
-	inbound, err := s.manager.registry.Create(ctx, router, logger, tag, inboundType, options)
+	inst := &instance{tag: tag, staging: s}
+	inbound, err := s.manager.registry.Create(contextWithInstance(ctx, inst), router, logger, tag, inboundType, options)
 	if err != nil {
 		return err
 	}
-	s.staged = append(s.staged, inbound)
+	inst.inbound = inbound
+	s.staged = append(s.staged, inst)
 	s.stagedTag[tag] = true
 	return nil
 }
@@ -72,13 +76,13 @@ func (s *Staging) Start() error {
 		m.access.Unlock()
 		return E.New("inbound manager is not started")
 	}
-	for _, inbound := range s.staged {
-		m.pending[inbound.Tag()] = s
+	for _, inst := range s.staged {
+		m.pending[inst.tag] = inst
 	}
 	m.access.Unlock()
 	for _, tag := range s.removed {
 		m.access.Lock()
-		_, loaded := m.inboundByTag[tag]
+		_, loaded := m.instanceByTag[tag]
 		m.access.Unlock()
 		if !loaded {
 			return E.New("inbound not found: ", tag)
@@ -90,8 +94,8 @@ func (s *Staging) Start() error {
 		}
 	}
 	for _, stage := range adapter.ListStartStages {
-		for _, inbound := range s.staged {
-			err := scope.Start(inboundName(inbound), inbound, stage)
+		for _, inst := range s.staged {
+			err := scope.Start(inboundName(inst.inbound), inst.inbound, stage)
 			if err != nil {
 				return err
 			}
@@ -109,39 +113,61 @@ func (s *Staging) Commit() {
 	s.done = true
 	m := s.manager
 	m.access.Lock()
-	inbounds := slices.Clone(m.inbounds)
-	for _, inbound := range s.staged {
-		inbounds = append(inbounds, inbound)
-		m.inboundByTag[inbound.Tag()] = inbound
-		if m.pending[inbound.Tag()] == s {
-			delete(m.pending, inbound.Tag())
+	for _, inst := range s.staged {
+		m.inboundByTag[inst.tag] = inst.inbound
+		m.instanceByTag[inst.tag] = inst
+		delete(m.removedTags, inst.tag)
+		if m.pending[inst.tag] == inst {
+			delete(m.pending, inst.tag)
+		}
+		inst.staging = nil
+	}
+	inbounds := make([]adapter.Inbound, 0, len(m.inboundByTag))
+	added := make(map[string]bool)
+	for _, tag := range s.order {
+		if inbound, loaded := m.inboundByTag[tag]; loaded && !added[tag] {
+			added[tag] = true
+			inbounds = append(inbounds, inbound)
+		}
+	}
+	for _, inbound := range m.inbounds {
+		if !added[inbound.Tag()] && m.inboundByTag[inbound.Tag()] == inbound {
+			added[inbound.Tag()] = true
+			inbounds = append(inbounds, inbound)
+		}
+	}
+	for _, inst := range s.staged {
+		if !added[inst.tag] {
+			added[inst.tag] = true
+			inbounds = append(inbounds, inst.inbound)
 		}
 	}
 	m.inbounds = inbounds
-	s.committed = true
 	m.access.Unlock()
 	close(s.finished)
 }
 
-// Discard closes the staged inbounds and fails their waiting connections.
+// Discard closes the staged inbounds and refuses their waiting connections.
 func (s *Staging) Discard() {
 	if s.done {
 		return
 	}
 	s.done = true
 	m := s.manager
-	for _, inbound := range s.staged {
-		err := m.closeInbound(inbound)
-		if err != nil {
-			s.logger.Warn(E.Cause(err, "close ", inboundName(inbound)))
-		}
-	}
 	m.access.Lock()
-	for _, inbound := range s.staged {
-		if m.pending[inbound.Tag()] == s {
-			delete(m.pending, inbound.Tag())
+	for _, inst := range s.staged {
+		inst.removed = true
+		inst.staging = nil
+		if m.pending[inst.tag] == inst {
+			delete(m.pending, inst.tag)
 		}
 	}
 	m.access.Unlock()
 	close(s.finished)
+	for _, inst := range s.staged {
+		err := m.closeInbound(inst.inbound)
+		if err != nil {
+			s.logger.Warn(E.Cause(err, "close ", inboundName(inst.inbound)))
+		}
+	}
 }

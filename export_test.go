@@ -16,3 +16,13 @@ func SetLiveRetireTiming(delay, poll time.Duration) func() {
 func (s *Box) LiveRetiring() int64 {
 	return s.liveRetiring.Load()
 }
+
+// SetLiveInboundsStartedHook sets a function that a live apply runs while
+// its new inbounds listen and its rules are not committed yet, and returns
+// a function that removes it.
+func SetLiveInboundsStartedHook(hook func()) func() {
+	liveInboundsStartedHook = hook
+	return func() {
+		liveInboundsStartedHook = nil
+	}
+}

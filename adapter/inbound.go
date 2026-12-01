@@ -47,10 +47,12 @@ type InboundManager interface {
 	// Remove closes a running inbound and the connections it accepted.
 	Remove(tag string) error
 	// TrackConnection records a connection that the inbound tag accepted, so
-	// that Remove closes it. While a live apply has a new inbound of tag
-	// staged, it waits until the apply finishes, and fails if the inbound
-	// was discarded.
-	TrackConnection(tag string, conn io.Closer) (untrack func(), err error)
+	// that Remove closes it; ctx is the connection's context, which tells
+	// the inbound instance that accepted it. A connection of a staged
+	// inbound waits until the live apply commits it, and one of a removed or
+	// discarded inbound fails. Calling untrack once the connection is done
+	// is required.
+	TrackConnection(ctx context.Context, tag string, conn io.Closer) (untrack func(), err error)
 }
 
 type InboundContext struct {

@@ -2,6 +2,7 @@ package box_test
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -9,6 +10,12 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/sagernet/sing-box"
+	"github.com/sagernet/sing-box/common/dialer"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/protocol/socks"
 
 	"github.com/stretchr/testify/require"
 )
@@ -118,11 +125,10 @@ func TestLiveApplyAddsInbound(t *testing.T) {
 	requireEcho(t, conn)
 	// The inbound answers CONNECT before routing; the rule closes the tunnel.
 	rejected := connectThrough(t, rejectedPort, echo)
-	if rejected != nil {
-		defer rejected.Close()
-		_, _ = io.WriteString(rejected, "ping")
-		requireClosed(t, rejected)
-	}
+	require.NotNil(t, rejected)
+	defer rejected.Close()
+	_, _ = io.WriteString(rejected, "ping")
+	requireClosed(t, rejected)
 }
 
 func requireClosed(t *testing.T, conn net.Conn) {
@@ -253,4 +259,193 @@ func TestLiveApplyDuplicateInboundTag(t *testing.T) {
 	_, err := applyLive(t, ctx, withInbounds(liveBaseConfig, mixedInbound("in", freePort(t), ""), mixedInbound("in", freePort(t), "")))
 	require.Error(t, err)
 	require.Empty(t, instance.Inbound().Inbounds())
+}
+
+// readUntilClosed reads conn until the other side closes it.
+func readUntilClosed(t *testing.T, conn net.Conn) string {
+	t.Helper()
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	content, err := io.ReadAll(conn)
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		require.False(t, netErr.Timeout(), "connection is still open")
+	}
+	return string(content)
+}
+
+func connectRequest(target string) string {
+	return "CONNECT " + target + " HTTP/1.1\r\nHost: " + target + "\r\n\r\n"
+}
+
+func TestLiveApplyConnectionDuringApplyUsesNewRules(t *testing.T) {
+	echo := startEchoServer(t)
+	ctx, _ := startLiveBox(t, liveBaseConfig)
+	port, rejectedPort := freePort(t), freePort(t)
+	config := withInbounds(liveBaseConfig, mixedInbound("in", port, ""), mixedInbound("in-rejected", rejectedPort, ""))
+	config = strings.Replace(config, `"rules": [
+      {"domain": ["a.test"], "outbound": "d1"}`, `"rules": [
+      {"inbound": ["in-rejected"], "action": "reject"},
+      {"domain": ["a.test"], "outbound": "d1"}`, 1)
+	var accepted, rejected net.Conn
+	restore := box.SetLiveInboundsStartedHook(func() {
+		// The new inbounds listen; their rules are not committed yet.
+		var err error
+		accepted, err = net.Dial("tcp", "127.0.0.1:"+strconv.Itoa(port))
+		require.NoError(t, err)
+		_, err = io.WriteString(accepted, connectRequest(echo)+"ping")
+		require.NoError(t, err)
+		rejected, err = net.Dial("tcp", "127.0.0.1:"+strconv.Itoa(rejectedPort))
+		require.NoError(t, err)
+		_, err = io.WriteString(rejected, connectRequest(echo)+"ping")
+		require.NoError(t, err)
+		time.Sleep(200 * time.Millisecond)
+	})
+	result, err := applyLive(t, ctx, config)
+	restore()
+	require.NoError(t, err)
+	require.True(t, result.Applied, result.Reason)
+	defer accepted.Close()
+	defer rejected.Close()
+	require.NotContains(t, readUntilClosed(t, rejected), "ping")
+	reply := make([]byte, len("HTTP/1.1 200 Connection established\r\n\r\nping"))
+	_ = accepted.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, err = io.ReadFull(accepted, reply)
+	require.NoError(t, err)
+	require.True(t, strings.HasSuffix(string(reply), "ping"), string(reply))
+}
+
+func TestLiveApplyRemoveRefusesHandshakeInProgress(t *testing.T) {
+	echo := startEchoServer(t)
+	port := freePort(t)
+	ctx, _ := startLiveBox(t, withInbounds(liveBaseConfig, mixedInbound("in", port, "")))
+	conn, err := net.Dial("tcp", "127.0.0.1:"+strconv.Itoa(port))
+	require.NoError(t, err)
+	defer conn.Close()
+	time.Sleep(100 * time.Millisecond)
+	result, err := applyLive(t, ctx, liveBaseConfig)
+	require.NoError(t, err)
+	require.True(t, result.Applied, result.Reason)
+	// The handshake ends after the inbound is gone: no rule routes it.
+	_, err = io.WriteString(conn, connectRequest(echo)+"ping")
+	require.NoError(t, err)
+	require.NotContains(t, readUntilClosed(t, conn), "ping")
+}
+
+func TestLiveApplyChangedInboundRefusesOldHandshake(t *testing.T) {
+	echo := startEchoServer(t)
+	port := freePort(t)
+	ctx, instance := startLiveBox(t, withInbounds(liveBaseConfig, mixedInbound("in", port, "")))
+	conn, err := net.Dial("tcp", "127.0.0.1:"+strconv.Itoa(port))
+	require.NoError(t, err)
+	defer conn.Close()
+	time.Sleep(100 * time.Millisecond)
+	// The new instance takes no password either: only the instance tells.
+	result, err := applyLive(t, ctx, withInbounds(liveBaseConfig, mixedInbound("in", port, `, "tcp_fast_open": true`)))
+	require.NoError(t, err)
+	require.True(t, result.Applied, result.Reason)
+	_, loaded := instance.Inbound().Get("in")
+	require.True(t, loaded)
+	_, err = io.WriteString(conn, connectRequest(echo)+"ping")
+	require.NoError(t, err)
+	require.NotContains(t, readUntilClosed(t, conn), "ping")
+	newConn := connectThrough(t, port, echo)
+	require.NotNil(t, newConn)
+	defer newConn.Close()
+	requireEcho(t, newConn)
+}
+
+func startUDPEchoServer(t *testing.T) *net.UDPAddr {
+	t.Helper()
+	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { conn.Close() })
+	go func() {
+		buffer := make([]byte, 2048)
+		for {
+			n, addr, readErr := conn.ReadFrom(buffer)
+			if readErr != nil {
+				return
+			}
+			_, _ = conn.WriteTo(buffer[:n], addr)
+		}
+	}()
+	return conn.LocalAddr().(*net.UDPAddr)
+}
+
+func udpEcho(conn net.PacketConn, target net.Addr, timeout time.Duration) bool {
+	_, err := conn.WriteTo([]byte("ping"), target)
+	if err != nil {
+		return false
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(timeout))
+	buffer := make([]byte, 64)
+	n, _, err := conn.ReadFrom(buffer)
+	return err == nil && string(buffer[:n]) == "ping"
+}
+
+func TestLiveApplyRemoveClosesUDPAssociate(t *testing.T) {
+	echo := startUDPEchoServer(t)
+	port, keptPort := freePort(t), freePort(t)
+	config := withInbounds(liveBaseConfig, mixedInbound("in", port, ""), mixedInbound("kept", keptPort, ""))
+	ctx, _ := startLiveBox(t, config)
+	associate := func(port int) net.PacketConn {
+		client := socks.NewClient(N.SystemDialer, M.ParseSocksaddrHostPort("127.0.0.1", uint16(port)), socks.Version5, "", "")
+		conn, err := client.ListenPacket(context.Background(), M.SocksaddrFromNet(echo))
+		require.NoError(t, err)
+		t.Cleanup(func() { conn.Close() })
+		return conn
+	}
+	conn, keptConn := associate(port), associate(keptPort)
+	require.True(t, udpEcho(conn, echo, 5*time.Second))
+	require.True(t, udpEcho(keptConn, echo, 5*time.Second))
+	result, err := applyLive(t, ctx, withInbounds(liveBaseConfig, mixedInbound("kept", keptPort, "")))
+	require.NoError(t, err)
+	require.True(t, result.Applied, result.Reason)
+	require.False(t, udpEcho(conn, echo, time.Second))
+	require.True(t, udpEcho(keptConn, echo, 5*time.Second))
+}
+
+func TestLiveApplyRemoveClosesShadowsocks(t *testing.T) {
+	for _, it := range []struct {
+		name     string
+		inbound  string
+		password string
+	}{
+		{"single", `"method": "aes-128-gcm", "password": "pw"`, "pw"},
+		{"multi", `"method": "2022-blake3-aes-128-gcm", "password": "AAAAAAAAAAAAAAAAAAAAAA==", "users": [{"name": "u", "password": "AQEBAQEBAQEBAQEBAQEBAQ=="}]`, "AAAAAAAAAAAAAAAAAAAAAA==:AQEBAQEBAQEBAQEBAQEBAQ=="},
+	} {
+		t.Run(it.name, func(t *testing.T) {
+			echo := startEchoServer(t)
+			port := freePort(t)
+			method := strings.Split(strings.Split(it.inbound, `"method": "`)[1], `"`)[0]
+			inbound := `{"type": "shadowsocks", "tag": "ss", "listen": "127.0.0.1", "listen_port": ` + strconv.Itoa(port) + `, ` + it.inbound + `}`
+			outbound := `{"type": "shadowsocks", "tag": "ss-out", "server": "127.0.0.1", "server_port": ` + strconv.Itoa(port) + `, "method": "` + method + `", "password": "` + it.password + `"},
+    {"type": "direct", "tag": "d2"},`
+			base := strings.Replace(liveBaseConfig, `{"type": "direct", "tag": "d2"},`, outbound, 1)
+			ctx, instance := startLiveBox(t, withInbounds(base, inbound))
+			detour := dialer.NewDetour(instance.Outbound(), "ss-out", false)
+			conn, err := detour.DialContext(context.Background(), N.NetworkTCP, M.ParseSocksaddr(echo))
+			require.NoError(t, err)
+			defer conn.Close()
+			requireEcho(t, conn)
+			result, err := applyLive(t, ctx, base)
+			require.NoError(t, err)
+			require.True(t, result.Applied, result.Reason)
+			requireClosed(t, conn)
+		})
+	}
+}
+
+func TestLiveApplyManagedShadowsocksRequiresRestart(t *testing.T) {
+	inbound := `{"type": "shadowsocks", "tag": "ss", "listen": "127.0.0.1", "listen_port": ` + strconv.Itoa(freePort(t)) + `, "method": "2022-blake3-aes-128-gcm", "password": "AAAAAAAAAAAAAAAAAAAAAA==", "users": [{"name": "u", "password": "AQEBAQEBAQEBAQEBAQEBAQ=="}]}`
+	base := strings.Replace(liveBaseConfig, `"outbounds": [`, `"services": [{"type": "ssm-api", "listen": "127.0.0.1", "listen_port": `+strconv.Itoa(freePort(t))+`, "servers": {"/": "ss"}}],
+  "outbounds": [`, 1)
+	ctx, instance := startLiveBox(t, withInbounds(base, inbound))
+	old, _ := instance.Inbound().Get("ss")
+	result, err := applyLive(t, ctx, base)
+	require.NoError(t, err)
+	require.True(t, result.RestartRequired)
+	require.Contains(t, result.Reason, "managed Shadowsocks")
+	current, _ := instance.Inbound().Get("ss")
+	require.Same(t, old, current)
 }

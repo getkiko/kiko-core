@@ -64,8 +64,15 @@ type Scope struct {
 	cancel   context.CancelFunc
 	logger   log.ContextLogger
 	access   sync.Mutex
-	cleanups []func() error
+	cleanups []scopeCleanup
 	children map[Lifecycle]*Scope
+}
+
+// scopeCleanup is a cleanup function, or the closing of the child scope of
+// component when component is set.
+type scopeCleanup struct {
+	component Lifecycle
+	cleanup   func() error
 }
 
 func NewScope(ctx context.Context, logger log.ContextLogger) *Scope {
@@ -84,7 +91,7 @@ func (s *Scope) Context() context.Context {
 
 func (s *Scope) Add(cleanup func() error) {
 	s.access.Lock()
-	s.cleanups = append(s.cleanups, cleanup)
+	s.cleanups = append(s.cleanups, scopeCleanup{cleanup: cleanup})
 	s.access.Unlock()
 }
 
@@ -99,7 +106,7 @@ func (s *Scope) Start(name string, component Lifecycle, stage StartStage) error 
 	if !loaded {
 		child = NewScope(s.ctx, s.logger)
 		s.children[component] = child
-		s.cleanups = append(s.cleanups, func() error {
+		s.cleanups = append(s.cleanups, scopeCleanup{component: component, cleanup: func() error {
 			done := LogElapsed(s.logger, "close ", name)
 			monitor := taskmonitor.New(s.logger, C.StopTimeout)
 			monitor.Start("close ", name)
@@ -110,7 +117,7 @@ func (s *Scope) Start(name string, component Lifecycle, stage StartStage) error 
 				return E.Cause(closeErr, "close ", name)
 			}
 			return nil
-		})
+		}})
 	}
 	s.access.Unlock()
 	done := LogElapsed(s.logger, stage, " ", name)
@@ -125,8 +132,8 @@ func (s *Scope) Start(name string, component Lifecycle, stage StartStage) error 
 	return nil
 }
 
-// Detach removes the child scope created for component, so that it can be
-// closed independently while the parent scope keeps running.
+// Detach removes the child scope created for component and its cleanup, so
+// that it can be closed independently while the parent scope keeps running.
 func (s *Scope) Detach(component Lifecycle) *Scope {
 	s.access.Lock()
 	defer s.access.Unlock()
@@ -135,6 +142,9 @@ func (s *Scope) Detach(component Lifecycle) *Scope {
 		return nil
 	}
 	delete(s.children, component)
+	s.cleanups = slices.DeleteFunc(s.cleanups, func(it scopeCleanup) bool {
+		return it.component == component
+	})
 	return child
 }
 
@@ -147,7 +157,7 @@ func (s *Scope) Close() error {
 	s.access.Unlock()
 	var cleanupErrors []error
 	for _, cleanup := range slices.Backward(cleanups) {
-		cleanupErrors = append(cleanupErrors, E.Expand(cleanup())...)
+		cleanupErrors = append(cleanupErrors, E.Expand(cleanup.cleanup())...)
 	}
 	return E.Errors(common.Filter(cleanupErrors, func(it error) bool {
 		return !E.IsClosed(it) && !E.IsCanceled(it)

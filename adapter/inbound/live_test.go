@@ -66,30 +66,56 @@ func startTestManager(t *testing.T) (*Manager, *testRegistry) {
 	return manager, registry
 }
 
-func trackAsync(manager *Manager, tag string, conn *testCloser) chan error {
+func trackAsync(manager *Manager, ctx context.Context, tag string, conn *testCloser) chan error {
 	result := make(chan error, 1)
 	go func() {
-		_, err := manager.TrackConnection(tag, conn)
+		_, err := manager.TrackConnection(ctx, tag, conn)
 		result <- err
 	}()
 	return result
 }
 
+// stage creates and starts the inbounds tags in a new staging.
+func stage(t *testing.T, manager *Manager, order []string, tags ...string) *Staging {
+	t.Helper()
+	logger := log.NewNOPFactory().Logger()
+	staging := manager.NewStaging(logger, order)
+	for _, tag := range tags {
+		require.NoError(t, staging.Create(context.Background(), nil, logger, tag, "test", nil))
+	}
+	require.NoError(t, staging.Start())
+	return staging
+}
+
+// acceptContext is the context of a connection that the instance of tag
+// running now accepted.
+func acceptContext(manager *Manager, tag string) context.Context {
+	manager.access.Lock()
+	defer manager.access.Unlock()
+	inst := manager.pending[tag]
+	if inst == nil {
+		inst = manager.instanceByTag[tag]
+	}
+	return contextWithInstance(context.Background(), inst)
+}
+
 func TestStagingConnectionsWaitForCommit(t *testing.T) {
 	manager, registry := startTestManager(t)
-	logger := log.NewNOPFactory().Logger()
-	staging := manager.NewStaging(logger)
-	require.NoError(t, staging.Create(context.Background(), nil, logger, "in", "test", nil))
-	require.NoError(t, staging.Start())
+	staging := stage(t, manager, nil, "in")
 	conn := new(testCloser)
-	tracked := trackAsync(manager, "in", conn)
+	// With and without the context of the instance.
+	tracked := trackAsync(manager, acceptContext(manager, "in"), "in", conn)
+	untracked := trackAsync(manager, context.Background(), "in", new(testCloser))
 	select {
 	case <-tracked:
+		t.Fatal("connection of a staged inbound routed before commit")
+	case <-untracked:
 		t.Fatal("connection of a staged inbound routed before commit")
 	case <-time.After(50 * time.Millisecond):
 	}
 	staging.Commit()
 	require.NoError(t, <-tracked)
+	require.NoError(t, <-untracked)
 
 	require.NoError(t, manager.Remove("in"))
 	require.True(t, registry.created["in"].closed.Load())
@@ -100,37 +126,88 @@ func TestStagingConnectionsWaitForCommit(t *testing.T) {
 
 func TestStagingDiscardFailsWaitingConnections(t *testing.T) {
 	manager, registry := startTestManager(t)
-	logger := log.NewNOPFactory().Logger()
-	staging := manager.NewStaging(logger)
-	require.NoError(t, staging.Create(context.Background(), nil, logger, "in", "test", nil))
-	require.NoError(t, staging.Start())
-	tracked := trackAsync(manager, "in", new(testCloser))
+	staging := stage(t, manager, nil, "in")
+	ctx := acceptContext(manager, "in")
+	tracked := trackAsync(manager, ctx, "in", new(testCloser))
 	time.Sleep(20 * time.Millisecond)
 	staging.Discard()
 	require.Error(t, <-tracked)
 	require.True(t, registry.created["in"].closed.Load())
 	_, loaded := manager.inboundByTag["in"]
 	require.False(t, loaded)
+	_, err := manager.TrackConnection(ctx, "in", new(testCloser))
+	require.Error(t, err)
 }
 
 func TestTrackConnectionUntrack(t *testing.T) {
 	manager, _ := startTestManager(t)
-	logger := log.NewNOPFactory().Logger()
-	staging := manager.NewStaging(logger)
-	require.NoError(t, staging.Create(context.Background(), nil, logger, "in", "test", nil))
-	require.NoError(t, staging.Start())
-	staging.Commit()
+	stage(t, manager, nil, "in").Commit()
+	ctx := acceptContext(manager, "in")
 	conn := new(testCloser)
-	untrack, err := manager.TrackConnection("in", conn)
+	untrack, err := manager.TrackConnection(ctx, "in", conn)
 	require.NoError(t, err)
 	untrack()
 	untrack()
-	require.Zero(t, manager.connections["in"].Len())
+	require.Zero(t, manager.instanceByTag["in"].connections.Len())
 	require.NoError(t, manager.Remove("in"))
 	require.False(t, conn.closed.Load())
-	// Tags that are no inbound are not tracked.
-	untrack, err = manager.TrackConnection("other", conn)
+	// Tags that are no inbound, such as endpoints, are not tracked.
+	untrack, err = manager.TrackConnection(context.Background(), "other", conn)
 	require.NoError(t, err)
 	untrack()
-	require.Empty(t, manager.connections)
+}
+
+func TestTrackConnectionRemovedInbound(t *testing.T) {
+	manager, _ := startTestManager(t)
+	stage(t, manager, nil, "in").Commit()
+	oldContext := acceptContext(manager, "in")
+	// A connection in its handshake during Remove reaches the router later.
+	require.NoError(t, manager.Remove("in"))
+	_, err := manager.TrackConnection(oldContext, "in", new(testCloser))
+	require.Error(t, err)
+	_, err = manager.TrackConnection(context.Background(), "in", new(testCloser))
+	require.Error(t, err)
+
+	// The tag runs again: the old instance's connections stay refused.
+	stage(t, manager, nil, "in").Commit()
+	_, err = manager.TrackConnection(oldContext, "in", new(testCloser))
+	require.Error(t, err)
+	untrack, err := manager.TrackConnection(acceptContext(manager, "in"), "in", new(testCloser))
+	require.NoError(t, err)
+	untrack()
+}
+
+func TestTrackConnectionChangedInbound(t *testing.T) {
+	manager, _ := startTestManager(t)
+	stage(t, manager, nil, "in").Commit()
+	oldContext := acceptContext(manager, "in")
+	oldConn := new(testCloser)
+	_, err := manager.TrackConnection(oldContext, "in", oldConn)
+	require.NoError(t, err)
+	logger := log.NewNOPFactory().Logger()
+	staging := manager.NewStaging(logger, []string{"in"})
+	staging.Remove("in")
+	require.NoError(t, staging.Create(context.Background(), nil, logger, "in", "test", nil))
+	require.NoError(t, staging.Start())
+	require.True(t, oldConn.closed.Load())
+	// An old-instance connection does not wait for the new instance.
+	_, err = manager.TrackConnection(oldContext, "in", new(testCloser))
+	require.Error(t, err)
+	staging.Commit()
+	_, err = manager.TrackConnection(oldContext, "in", new(testCloser))
+	require.Error(t, err)
+}
+
+func TestStagingCommitKeepsOrder(t *testing.T) {
+	manager, _ := startTestManager(t)
+	order := []string{"a", "b", "c"}
+	stage(t, manager, order, "a", "b", "c").Commit()
+	require.NoError(t, manager.Remove("b"))
+	// b is restored at its place.
+	stage(t, manager, order, "b").Commit()
+	var tags []string
+	for _, inbound := range manager.Inbounds() {
+		tags = append(tags, inbound.Tag())
+	}
+	require.Equal(t, order, tags)
 }
