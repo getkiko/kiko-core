@@ -28,6 +28,8 @@ type Manager struct {
 	// discarded, and not created again. It grows by the distinct tags
 	// that live applies removed, and is cleared when the manager closes.
 	removedTags map[string]bool
+	// waiting counts connections waiting for a staged instance.
+	waiting int
 }
 
 // instance is one inbound object and the connections it accepted. A
@@ -204,9 +206,11 @@ func (m *Manager) TrackConnection(ctx context.Context, tag string, conn io.Close
 		}
 	}
 	if staging := inst.staging; staging != nil {
+		m.waiting++
 		m.access.Unlock()
 		<-staging.finished
 		m.access.Lock()
+		m.waiting--
 	}
 	if inst.removed {
 		m.access.Unlock()
@@ -222,6 +226,14 @@ func (m *Manager) TrackConnection(ctx context.Context, tag string, conn io.Close
 			m.access.Unlock()
 		})
 	}, nil
+}
+
+// Waiting returns the number of connections that wait for a live apply to
+// commit the inbound that accepted them.
+func (m *Manager) Waiting() int {
+	m.access.Lock()
+	defer m.access.Unlock()
+	return m.waiting
 }
 
 func inboundName(inbound adapter.Inbound) string {

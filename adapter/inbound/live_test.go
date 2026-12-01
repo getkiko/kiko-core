@@ -111,12 +111,13 @@ func TestStagingConnectionsWaitForCommit(t *testing.T) {
 	// With and without the context of the instance.
 	tracked := trackAsync(manager, acceptContext(manager, "in"), "in", conn)
 	untracked := trackAsync(manager, context.Background(), "in", new(testCloser))
+	require.Eventually(t, func() bool { return manager.Waiting() == 2 }, 5*time.Second, time.Millisecond)
 	select {
 	case <-tracked:
 		t.Fatal("connection of a staged inbound routed before commit")
 	case <-untracked:
 		t.Fatal("connection of a staged inbound routed before commit")
-	case <-time.After(50 * time.Millisecond):
+	default:
 	}
 	staging.Commit()
 	require.NoError(t, <-tracked)
@@ -134,7 +135,7 @@ func TestStagingDiscardFailsWaitingConnections(t *testing.T) {
 	staging := stage(t, manager, nil, "in")
 	ctx := acceptContext(manager, "in")
 	tracked := trackAsync(manager, ctx, "in", new(testCloser))
-	time.Sleep(20 * time.Millisecond)
+	require.Eventually(t, func() bool { return manager.Waiting() == 1 }, 5*time.Second, time.Millisecond)
 	staging.Discard()
 	require.Error(t, <-tracked)
 	require.True(t, registry.created["in"].closed.Load())
@@ -244,10 +245,14 @@ func TestStagingChangedInboundRefusesOldContextless(t *testing.T) {
 	stage(t, manager, nil, "in").Commit()
 	// A connection of the old instance without the instance context reaches
 	// the router while the old instance closes.
-	var tracked chan error
+	// Remove has released the manager's lock when the inbound closes.
+	var (
+		trackErr error
+		called   bool
+	)
 	registry.created["in"].onClose = func() {
-		tracked = trackAsync(manager, context.Background(), "in", new(testCloser))
-		time.Sleep(20 * time.Millisecond)
+		called = true
+		_, trackErr = manager.TrackConnection(context.Background(), "in", new(testCloser))
 	}
 	logger := log.NewNOPFactory().Logger()
 	staging := manager.NewStaging(logger, []string{"in"})
@@ -255,6 +260,6 @@ func TestStagingChangedInboundRefusesOldContextless(t *testing.T) {
 	require.NoError(t, staging.Create(context.Background(), nil, logger, "in", "test", nil))
 	require.NoError(t, staging.Start())
 	staging.Commit()
-	require.NotNil(t, tracked)
-	require.Error(t, <-tracked)
+	require.True(t, called)
+	require.Error(t, trackErr)
 }

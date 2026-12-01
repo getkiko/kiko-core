@@ -279,7 +279,9 @@ func connectRequest(target string) string {
 
 func TestLiveApplyConnectionDuringApplyUsesNewRules(t *testing.T) {
 	echo := startEchoServer(t)
-	ctx, _ := startLiveBox(t, liveBaseConfig)
+	ctx, instance := startLiveBox(t, liveBaseConfig)
+	waiting, isWaiting := instance.Inbound().(interface{ Waiting() int })
+	require.True(t, isWaiting)
 	port, rejectedPort := freePort(t), freePort(t)
 	config := withInbounds(liveBaseConfig, mixedInbound("in", port, ""), mixedInbound("in-rejected", rejectedPort, ""))
 	config = strings.Replace(config, `"rules": [
@@ -298,7 +300,8 @@ func TestLiveApplyConnectionDuringApplyUsesNewRules(t *testing.T) {
 		require.NoError(t, err)
 		_, err = io.WriteString(rejected, connectRequest(echo)+"ping")
 		require.NoError(t, err)
-		time.Sleep(200 * time.Millisecond)
+		// Both connections wait for the commit.
+		require.Eventually(t, func() bool { return waiting.Waiting() == 2 }, 5*time.Second, time.Millisecond)
 	})
 	result, err := applyLive(t, ctx, config)
 	restore()
@@ -314,19 +317,44 @@ func TestLiveApplyConnectionDuringApplyUsesNewRules(t *testing.T) {
 	require.True(t, strings.HasSuffix(string(reply), "ping"), string(reply))
 }
 
+// socks5Greet opens a connection to the mixed inbound on port and ends the
+// SOCKS5 greeting: the inbound has accepted it, and its handshake waits
+// for the request.
+func socks5Greet(t *testing.T, port int) net.Conn {
+	t.Helper()
+	conn, err := net.Dial("tcp", "127.0.0.1:"+strconv.Itoa(port))
+	require.NoError(t, err)
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	_, err = conn.Write([]byte{5, 1, 0})
+	require.NoError(t, err)
+	reply := make([]byte, 2)
+	_, err = io.ReadFull(conn, reply)
+	require.NoError(t, err)
+	require.Equal(t, []byte{5, 0}, reply)
+	_ = conn.SetDeadline(time.Time{})
+	return conn
+}
+
+func socks5Request(t *testing.T, target string) []byte {
+	t.Helper()
+	address, err := net.ResolveTCPAddr("tcp", target)
+	require.NoError(t, err)
+	ip := address.IP.To4()
+	require.NotNil(t, ip)
+	return append([]byte{5, 1, 0, 1, ip[0], ip[1], ip[2], ip[3]}, byte(address.Port>>8), byte(address.Port))
+}
+
 func TestLiveApplyRemoveRefusesHandshakeInProgress(t *testing.T) {
 	echo := startEchoServer(t)
 	port := freePort(t)
 	ctx, _ := startLiveBox(t, withInbounds(liveBaseConfig, mixedInbound("in", port, "")))
-	conn, err := net.Dial("tcp", "127.0.0.1:"+strconv.Itoa(port))
-	require.NoError(t, err)
+	conn := socks5Greet(t, port)
 	defer conn.Close()
-	time.Sleep(100 * time.Millisecond)
 	result, err := applyLive(t, ctx, liveBaseConfig)
 	require.NoError(t, err)
 	require.True(t, result.Applied, result.Reason)
 	// The handshake ends after the inbound is gone: no rule routes it.
-	_, err = io.WriteString(conn, connectRequest(echo)+"ping")
+	_, err = conn.Write(append(socks5Request(t, echo), "ping"...))
 	require.NoError(t, err)
 	require.NotContains(t, readUntilClosed(t, conn), "ping")
 }
@@ -335,17 +363,15 @@ func TestLiveApplyChangedInboundRefusesOldHandshake(t *testing.T) {
 	echo := startEchoServer(t)
 	port := freePort(t)
 	ctx, instance := startLiveBox(t, withInbounds(liveBaseConfig, mixedInbound("in", port, "")))
-	conn, err := net.Dial("tcp", "127.0.0.1:"+strconv.Itoa(port))
-	require.NoError(t, err)
+	conn := socks5Greet(t, port)
 	defer conn.Close()
-	time.Sleep(100 * time.Millisecond)
 	// The new instance takes no password either: only the instance tells.
 	result, err := applyLive(t, ctx, withInbounds(liveBaseConfig, mixedInbound("in", port, `, "tcp_fast_open": true`)))
 	require.NoError(t, err)
 	require.True(t, result.Applied, result.Reason)
 	_, loaded := instance.Inbound().Get("in")
 	require.True(t, loaded)
-	_, err = io.WriteString(conn, connectRequest(echo)+"ping")
+	_, err = conn.Write(append(socks5Request(t, echo), "ping"...))
 	require.NoError(t, err)
 	require.NotContains(t, readUntilClosed(t, conn), "ping")
 	newConn := connectThrough(t, port, echo)
