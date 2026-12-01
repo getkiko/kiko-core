@@ -415,6 +415,12 @@ func TestLiveApplyRemoveClosesShadowsocks(t *testing.T) {
 		{"multi", `"method": "2022-blake3-aes-128-gcm", "password": "AAAAAAAAAAAAAAAAAAAAAA==", "users": [{"name": "u", "password": "AQEBAQEBAQEBAQEBAQEBAQ=="}]`, "AAAAAAAAAAAAAAAAAAAAAA==:AQEBAQEBAQEBAQEBAQEBAQ=="},
 	} {
 		t.Run(it.name, func(t *testing.T) {
+			if it.name == "multi" && raceEnabled {
+				// sing-shadowsocks: serverConn.Close of shadowaead_2022 reads the
+				// writer that its first Write sets, unsynchronized; any connection
+				// that ends with an error, as one closed here, trips the detector.
+				t.Skip("shadowaead_2022 races on close")
+			}
 			echo := startEchoServer(t)
 			port := freePort(t)
 			method := strings.Split(strings.Split(it.inbound, `"method": "`)[1], `"`)[0]
@@ -448,4 +454,26 @@ func TestLiveApplyManagedShadowsocksRequiresRestart(t *testing.T) {
 	require.Contains(t, result.Reason, "managed Shadowsocks")
 	current, _ := instance.Inbound().Get("ss")
 	require.Same(t, old, current)
+}
+
+// VLESS over WebSocket: connections are taken over from HTTP requests.
+func TestLiveApplyRemoveClosesWebSocketInbound(t *testing.T) {
+	echo := startEchoServer(t)
+	port := freePort(t)
+	const uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
+	transport := `"transport": {"type": "ws", "path": "/w"}`
+	inbound := `{"type": "vless", "tag": "vl", "listen": "127.0.0.1", "listen_port": ` + strconv.Itoa(port) + `, "users": [{"uuid": "` + uuid + `"}], ` + transport + `}`
+	outbound := `{"type": "vless", "tag": "vl-out", "server": "127.0.0.1", "server_port": ` + strconv.Itoa(port) + `, "uuid": "` + uuid + `", ` + transport + `},
+    {"type": "direct", "tag": "d2"},`
+	base := strings.Replace(liveBaseConfig, `{"type": "direct", "tag": "d2"},`, outbound, 1)
+	ctx, instance := startLiveBox(t, withInbounds(base, inbound))
+	detour := dialer.NewDetour(instance.Outbound(), "vl-out", false)
+	conn, err := detour.DialContext(context.Background(), N.NetworkTCP, M.ParseSocksaddr(echo))
+	require.NoError(t, err)
+	defer conn.Close()
+	requireEcho(t, conn)
+	result, err := applyLive(t, ctx, base)
+	require.NoError(t, err)
+	require.True(t, result.Applied, result.Reason)
+	requireClosed(t, conn)
 }

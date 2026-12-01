@@ -15,6 +15,8 @@ import (
 type testInbound struct {
 	tag    string
 	closed atomic.Bool
+	// onClose runs while the inbound closes.
+	onClose func()
 }
 
 func (i *testInbound) Type() string { return "test" }
@@ -25,6 +27,9 @@ func (i *testInbound) Start(stage adapter.StartStage, scope *adapter.Scope) erro
 	if stage == adapter.StartStateStart {
 		scope.Add(func() error {
 			i.closed.Store(true)
+			if i.onClose != nil {
+				i.onClose()
+			}
 			return nil
 		})
 	}
@@ -210,4 +215,46 @@ func TestStagingCommitKeepsOrder(t *testing.T) {
 		tags = append(tags, inbound.Tag())
 	}
 	require.Equal(t, order, tags)
+}
+
+// Inbounds such as those over HTTP transports may not pass the instance
+// context on: their connections fall back to the tag.
+func TestStagingDiscardRefusesContextless(t *testing.T) {
+	manager, _ := startTestManager(t)
+	stage(t, manager, nil, "new").Discard()
+	_, err := manager.TrackConnection(context.Background(), "new", new(testCloser))
+	require.Error(t, err)
+
+	// A tag that still runs its old instance is not refused.
+	stage(t, manager, nil, "kept").Commit()
+	stage(t, manager, nil, "kept").Discard()
+	untrack, err := manager.TrackConnection(context.Background(), "kept", new(testCloser))
+	require.NoError(t, err)
+	untrack()
+
+	// The tag runs again.
+	stage(t, manager, nil, "new").Commit()
+	untrack, err = manager.TrackConnection(context.Background(), "new", new(testCloser))
+	require.NoError(t, err)
+	untrack()
+}
+
+func TestStagingChangedInboundRefusesOldContextless(t *testing.T) {
+	manager, registry := startTestManager(t)
+	stage(t, manager, nil, "in").Commit()
+	// A connection of the old instance without the instance context reaches
+	// the router while the old instance closes.
+	var tracked chan error
+	registry.created["in"].onClose = func() {
+		tracked = trackAsync(manager, context.Background(), "in", new(testCloser))
+		time.Sleep(20 * time.Millisecond)
+	}
+	logger := log.NewNOPFactory().Logger()
+	staging := manager.NewStaging(logger, []string{"in"})
+	staging.Remove("in")
+	require.NoError(t, staging.Create(context.Background(), nil, logger, "in", "test", nil))
+	require.NoError(t, staging.Start())
+	staging.Commit()
+	require.NotNil(t, tracked)
+	require.Error(t, <-tracked)
 }

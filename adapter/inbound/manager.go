@@ -24,7 +24,9 @@ type Manager struct {
 	instanceByTag map[string]*instance
 	// pending holds the instances a live apply has staged.
 	pending map[string]*instance
-	// removedTags are the tags of inbounds removed and not created again.
+	// removedTags are the tags of inbounds removed, or staged and
+	// discarded, and not created again. It grows by the distinct tags
+	// that live applies removed, and is cleared when the manager closes.
 	removedTags map[string]bool
 }
 
@@ -72,6 +74,14 @@ func (m *Manager) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	m.scope = scope
 	inbounds := m.inbounds
 	m.access.Unlock()
+	if stage == adapter.StartStateInitialize {
+		scope.Add(func() error {
+			m.access.Lock()
+			clear(m.removedTags)
+			m.access.Unlock()
+			return nil
+		})
+	}
 	for _, inbound := range inbounds {
 		err := scope.Start(inboundName(inbound), inbound, stage)
 		if err != nil {
@@ -142,9 +152,20 @@ func (m *Manager) Remove(tag string) error {
 	m.access.Unlock()
 	err := m.closeInbound(inst.inbound)
 	for _, closer := range closers {
-		common.Close(closer)
+		closeConnection(closer)
 	}
 	return err
+}
+
+// closeConnection closes the connection under the protocol wrappers of
+// conn. The goroutines that copy conn see it fail and close the wrappers
+// themselves: closing a wrapper from here would race with its writes.
+func closeConnection(conn io.Closer) {
+	if closer, isCloser := common.Top(conn).(io.Closer); isCloser {
+		closer.Close()
+		return
+	}
+	conn.Close()
 }
 
 // closeInbound closes what an inbound opened when it started: its start

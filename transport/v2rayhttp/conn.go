@@ -278,10 +278,14 @@ func (w *HTTP2ConnWrapper) Upstream() any {
 	return w.ExtendedConn
 }
 
-func DupContext(ctx context.Context) context.Context {
+// DupContext returns the context for a connection taken over from an HTTP
+// request: base, the server's context, which outlives the request, with
+// the log ID of ctx, the request's context. Values of base, as the inbound
+// instance, stay with the connection.
+func DupContext(base context.Context, ctx context.Context) context.Context {
 	id, loaded := log.IDFromContext(ctx)
 	if !loaded {
-		return context.Background()
+		return base
 	}
-	return log.ContextWithID(context.Background(), id)
+	return log.ContextWithID(base, id)
 }

@@ -76,10 +76,10 @@ func (s *Staging) Start() error {
 		m.access.Unlock()
 		return E.New("inbound manager is not started")
 	}
-	for _, inst := range s.staged {
-		m.pending[inst.tag] = inst
-	}
 	m.access.Unlock()
+	// A connection without the instance context that reaches the router
+	// while a changed inbound's old instance closes is refused as one of a
+	// removed tag; once the new instance is pending, it waits for it.
 	for _, tag := range s.removed {
 		m.access.Lock()
 		_, loaded := m.instanceByTag[tag]
@@ -93,6 +93,11 @@ func (s *Staging) Start() error {
 			s.logger.Warn(E.Cause(err, "close inbound[", tag, "]"))
 		}
 	}
+	m.access.Lock()
+	for _, inst := range s.staged {
+		m.pending[inst.tag] = inst
+	}
+	m.access.Unlock()
 	for _, stage := range adapter.ListStartStages {
 		for _, inst := range s.staged {
 			err := scope.Start(inboundName(inst.inbound), inst.inbound, stage)
@@ -160,6 +165,11 @@ func (s *Staging) Discard() {
 		inst.staging = nil
 		if m.pending[inst.tag] == inst {
 			delete(m.pending, inst.tag)
+		}
+		// The discarded instance listened: its connections without the
+		// instance context are refused like those of a removed inbound.
+		if _, running := m.instanceByTag[inst.tag]; !running {
+			m.removedTags[inst.tag] = true
 		}
 	}
 	m.access.Unlock()
