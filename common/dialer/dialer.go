@@ -26,6 +26,9 @@ type Options struct {
 	DisableEmptyDirectCheck bool
 	DirectOutbound          bool
 	DefaultOutbound         bool
+	// RefuseAddress, when set, refuses destinations for which it is true,
+	// checked on the addresses that names resolve to.
+	RefuseAddress func(addr netip.Addr) bool
 }
 
 // TODO: merge with NewWithOptions
@@ -57,9 +60,14 @@ func NewWithOptions(options Options) (N.Dialer, error) {
 		}
 		dialer = NewDefaultOutboundDetour(outboundManager)
 	} else {
-		dialer, err = NewDefault(options.Context, dialOptions)
+		var defaultDialer *DefaultDialer
+		defaultDialer, err = NewDefault(options.Context, dialOptions)
 		if err != nil {
 			return nil, err
+		}
+		dialer = defaultDialer
+		if options.RefuseAddress != nil {
+			dialer = newAddressRefusingDialer(defaultDialer, options.RefuseAddress)
 		}
 	}
 	if options.RemoteIsDomain && (!hasDetour || options.ResolverOnDetour || dialOptions.DomainResolver != nil && dialOptions.DomainResolver.Server != "") {

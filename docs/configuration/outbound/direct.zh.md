@@ -15,6 +15,7 @@ icon: material/alert-decagram
 {
   "type": "direct",
   "tag": "direct-out",
+  "refuse_local": false,
   
   "override_address": "1.0.0.1",
   "override_port": 53,
@@ -24,6 +25,10 @@ icon: material/alert-decagram
 ```
 
 ### 字段
+
+#### refuse_local
+
+拒绝目标为本机的连接：`127.0.0.0/8`、`0.0.0.0/8`、`::1`、`::`（包括 IPv4 映射形式）以及本机所有网络接口的地址（包括链路本地地址）。域名在解析后检查，每个 UDP 包都会检查。接口地址随网络变化更新。本地网络中的其他主机仍可访问。
 
 #### override_address
 

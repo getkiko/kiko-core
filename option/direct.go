@@ -16,6 +16,10 @@ type DirectInboundOptions struct {
 
 type _DirectOutboundOptions struct {
 	DialerOptions
+	// RefuseLocal refuses destinations that are this computer: loopback,
+	// unspecified and the addresses of its network interfaces, after names
+	// are resolved.
+	RefuseLocal bool `json:"refuse_local,omitempty"`
 	// Deprecated: Use Route Action instead
 	OverrideAddress string `json:"override_address,omitempty" schema:"omit"`
 	// Deprecated: Use Route Action instead

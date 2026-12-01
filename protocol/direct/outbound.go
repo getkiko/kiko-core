@@ -45,6 +45,9 @@ type Outbound struct {
 	domainStrategy C.DomainStrategy
 	fallbackDelay  time.Duration
 	isEmpty        bool
+	refuseLocal    bool
+	// localAddresses are the addresses of this computer's interfaces.
+	localAddresses common.TypedValue[map[netip.Addr]struct{}]
 	myAddresses    common.TypedValue[[]netip.Prefix]
 	icmpPort       *ping.Port
 }
@@ -54,16 +57,26 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	if options.Detour != "" {
 		return nil, E.New("`detour` is not supported in direct context")
 	}
+	var (
+		h             *Outbound
+		refuseAddress func(netip.Addr) bool
+	)
+	if options.RefuseLocal {
+		refuseAddress = func(addr netip.Addr) bool {
+			return h.isLocalAddress(addr)
+		}
+	}
 	outboundDialer, err := dialer.NewWithOptions(dialer.Options{
 		Context:        ctx,
 		Options:        options.DialerOptions,
 		RemoteIsDomain: true,
 		DirectOutbound: true,
+		RefuseAddress:  refuseAddress,
 	})
 	if err != nil {
 		return nil, err
 	}
-	outbound := &Outbound{
+	h = &Outbound{
 		Adapter: outbound.NewAdapterWithDialerOptions(C.TypeDirect, tag, []string{N.NetworkTCP, N.NetworkUDP, N.NetworkICMP}, options.DialerOptions),
 		ctx:     ctx,
 		logger:  logger,
@@ -72,21 +85,22 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		domainStrategy: C.DomainStrategy(options.DomainStrategy),
 		fallbackDelay:  time.Duration(options.FallbackDelay),
 		dialer:         outboundDialer.(dialer.ParallelInterfaceDialer),
-		isEmpty: reflect.DeepEqual(options.DialerOptions, option.DialerOptions{
+		isEmpty: !options.RefuseLocal && reflect.DeepEqual(options.DialerOptions, option.DialerOptions{
 			AbstractDialerOptions: option.AbstractDialerOptions{UDPFragmentDefault: true},
 		}),
+		refuseLocal: options.RefuseLocal,
 	}
 	//nolint:staticcheck
 	if options.ProxyProtocol != 0 {
 		return nil, E.New("Proxy Protocol is deprecated and removed in sing-box 1.6.0")
 	}
-	if defaultDialer, isDefaultDialer := common.Cast[*dialer.DefaultDialer](outbound.dialer); isDefaultDialer {
+	if defaultDialer, isDefaultDialer := common.Cast[*dialer.DefaultDialer](h.dialer); isDefaultDialer {
 		icmpControl := defaultDialer.ICMPControl()
-		outbound.icmpPort = ping.NewPort(ctx, logger, func(destination netip.Addr) control.Func {
+		h.icmpPort = ping.NewPort(ctx, logger, func(destination netip.Addr) control.Func {
 			return icmpControl
 		}, 0)
 	}
-	return outbound, nil
+	return h, nil
 }
 
 func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
@@ -94,6 +108,9 @@ func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	case adapter.StartStateInitialize:
 		if h.icmpPort != nil {
 			scope.Add(h.icmpPort.Close)
+		}
+		if h.refuseLocal {
+			h.watchLocalAddresses(scope)
 		}
 	case adapter.StartStatePostStart, adapter.StartStateStarted:
 		if len(h.myAddresses.Load()) == 0 {
@@ -128,6 +145,47 @@ func (h *Outbound) fetchMyAddresses() {
 		return
 	}
 	h.myAddresses.Store(myAddresses)
+}
+
+// watchLocalAddresses keeps localAddresses to the interfaces that the
+// network manager's interface finder knows, which it updates on every
+// network change.
+func (h *Outbound) watchLocalAddresses(scope *adapter.Scope) {
+	finder := h.network.InterfaceFinder()
+	if len(finder.Interfaces()) == 0 {
+		// No interface monitor has filled the finder yet.
+		err := finder.Update()
+		if err != nil {
+			h.logger.Warn(E.Cause(err, "read interface addresses"))
+		}
+	}
+	h.updateLocalAddresses(finder.Interfaces())
+	element := finder.RegisterInterfaceUpdateCallback(h.updateLocalAddresses)
+	scope.Add(func() error {
+		finder.UnregisterInterfaceUpdateCallback(element)
+		return nil
+	})
+}
+
+func (h *Outbound) updateLocalAddresses(interfaces []control.Interface) {
+	addresses := make(map[netip.Addr]struct{})
+	for _, networkInterface := range interfaces {
+		for _, prefix := range networkInterface.Addresses {
+			addresses[prefix.Addr().Unmap().WithZone("")] = struct{}{}
+		}
+	}
+	h.localAddresses.Store(addresses)
+}
+
+// isLocalAddress reports whether addr is this computer: loopback,
+// unspecified or an address of one of its interfaces.
+func (h *Outbound) isLocalAddress(addr netip.Addr) bool {
+	addr = addr.Unmap().WithZone("")
+	if dialer.IsLoopbackOrUnspecified(addr) {
+		return true
+	}
+	_, isLocal := h.localAddresses.Load()[addr]
+	return isLocal
 }
 
 func (h *Outbound) InterfaceUpdated(ctx context.Context) {
@@ -185,6 +243,10 @@ func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 
 func (h *Outbound) PreMatchFlow(network string, destination netip.Addr) adapter.PreMatchAction {
 	if network == N.NetworkICMP && h.icmpPort != nil {
+		if h.refuseLocal && h.isLocalAddress(destination) {
+			h.logger.Error("reject ", network, " connection to ", destination, ": the outbound refuses addresses of this computer")
+			return adapter.PreMatchReject
+		}
 		if h.isMyLoopbackAddress(destination) {
 			h.logger.Error("reject ", network, " connection to ", destination, ": loopback connection to TUN range")
 			return adapter.PreMatchReject

@@ -15,6 +15,7 @@ icon: material/alert-decagram
 {
   "type": "direct",
   "tag": "direct-out",
+  "refuse_local": false,
   
   "override_address": "1.0.0.1",
   "override_port": 53,
@@ -24,6 +25,10 @@ icon: material/alert-decagram
 ```
 
 ### Fields
+
+#### refuse_local
+
+Refuse destinations that are this computer: `127.0.0.0/8`, `0.0.0.0/8`, `::1`, `::` (IPv4-mapped forms included) and every address of its network interfaces, link-local ones included. Domain names are checked after they are resolved, and every UDP packet is checked. The interface addresses follow network changes. Other hosts of the local network stay reachable.
 
 #### override_address
 
