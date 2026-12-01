@@ -58,15 +58,38 @@ func (r *Router) RouteConnection(ctx context.Context, conn net.Conn, metadata ad
 }
 
 func (r *Router) RouteConnectionEx(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
-	err := r.routeConnection(ctx, conn, metadata, onClose)
+	trackedClose, err := r.trackInboundConnection(metadata, conn, onClose)
+	if err == nil {
+		err = r.routeConnection(ctx, conn, metadata, trackedClose)
+	}
 	if err != nil {
-		N.CloseOnHandshakeFailure(conn, onClose, err)
+		N.CloseOnHandshakeFailure(conn, trackedClose, err)
 		if E.IsClosedOrCanceled(err) || R.IsRejected(err) {
 			r.logger.DebugContext(ctx, "connection closed: ", err)
 		} else {
 			r.logger.ErrorContext(ctx, err)
 		}
 	}
+}
+
+// trackInboundConnection records conn with the inbound manager, which closes
+// it when a live apply removes the inbound that accepted it. The returned
+// close handler, which the connection must end with, stops tracking it. On
+// error onClose is returned unchanged.
+func (r *Router) trackInboundConnection(metadata adapter.InboundContext, conn io.Closer, onClose N.CloseHandlerFunc) (N.CloseHandlerFunc, error) {
+	if metadata.Inbound == "" || metadata.Internal || r.inbound == nil {
+		return onClose, nil
+	}
+	untrack, err := r.inbound.TrackConnection(metadata.Inbound, conn)
+	if err != nil {
+		return onClose, err
+	}
+	return func(err error) {
+		untrack()
+		if onClose != nil {
+			onClose(err)
+		}
+	}, nil
 }
 
 func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) error {
@@ -286,9 +309,12 @@ func (r *Router) RoutePacketConnection(ctx context.Context, conn N.PacketConn, m
 }
 
 func (r *Router) RoutePacketConnectionEx(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
-	err := r.routePacketConnection(ctx, conn, metadata, onClose)
+	trackedClose, err := r.trackInboundConnection(metadata, conn, onClose)
+	if err == nil {
+		err = r.routePacketConnection(ctx, conn, metadata, trackedClose)
+	}
 	if err != nil {
-		N.CloseOnHandshakeFailure(conn, onClose, err)
+		N.CloseOnHandshakeFailure(conn, trackedClose, err)
 		if E.IsClosedOrCanceled(err) || R.IsRejected(err) {
 			r.logger.DebugContext(ctx, "connection closed: ", err)
 		} else {

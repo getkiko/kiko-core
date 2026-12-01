@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"context"
+	"io"
 	"net"
 	"net/netip"
 	"sync"
@@ -43,6 +44,13 @@ type InboundManager interface {
 	Inbounds() []Inbound
 	Get(tag string) (Inbound, bool)
 	Create(ctx context.Context, router Router, logger log.ContextLogger, tag string, inboundType string, options any) error
+	// Remove closes a running inbound and the connections it accepted.
+	Remove(tag string) error
+	// TrackConnection records a connection that the inbound tag accepted, so
+	// that Remove closes it. While a live apply has a new inbound of tag
+	// staged, it waits until the apply finishes, and fails if the inbound
+	// was discarded.
+	TrackConnection(tag string, conn io.Closer) (untrack func(), err error)
 }
 
 type InboundContext struct {

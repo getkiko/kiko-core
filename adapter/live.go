@@ -6,8 +6,9 @@ import (
 )
 
 // LiveApplyProtocol is the revision of the live configuration apply protocol
-// exposed through the daemon API.
-const LiveApplyProtocol = 1
+// exposed through the daemon API. Revision 2 applies inbounds other than TUN
+// live.
+const LiveApplyProtocol = 2
 
 type LiveConfigResult struct {
 	Applied         bool
@@ -15,8 +16,8 @@ type LiveConfigResult struct {
 	Reason          string
 }
 
-// LiveConfigApplier applies route rules, outbounds, DNS servers and DNS rules
-// to a running instance without recreating it.
+// LiveConfigApplier applies inbounds other than TUN, route rules, outbounds,
+// DNS servers and DNS rules to a running instance without recreating it.
 type LiveConfigApplier interface {
 	ApplyLiveConfig(ctx context.Context, content []byte, revision int64) (LiveConfigResult, error)
 }

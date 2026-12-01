@@ -201,21 +201,6 @@ func TestLiveApplyDetourChain(t *testing.T) {
 	require.NotSame(t, oldS2, newS2)
 }
 
-func TestLiveApplyInboundRequiresRestart(t *testing.T) {
-	ctx, instance := startLiveBox(t, liveBaseConfig)
-	oldD1, _ := instance.Outbound().Outbound("d1")
-	newConfig := strings.Replace(liveBaseConfig, `"outbounds": [`, `"inbounds": [{"type": "mixed", "tag": "in", "listen": "127.0.0.1", "listen_port": 0}],
-  "outbounds": [`, 1)
-	newConfig = strings.Replace(newConfig, `{"type": "direct", "tag": "d1", "connect_timeout": "5s"}`, `{"type": "direct", "tag": "d1", "connect_timeout": "3s"}`, 1)
-	result, err := applyLive(t, ctx, newConfig)
-	require.NoError(t, err)
-	require.False(t, result.Applied)
-	require.True(t, result.RestartRequired)
-	require.Contains(t, result.Reason, "inbounds")
-	currentD1, _ := instance.Outbound().Outbound("d1")
-	require.Same(t, oldD1, currentD1)
-}
-
 func TestLiveApplyRollbackOnBadOutbound(t *testing.T) {
 	ctx, instance := startLiveBox(t, liveBaseConfig)
 	oldD1, _ := instance.Outbound().Outbound("d1")

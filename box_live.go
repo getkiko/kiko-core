@@ -45,8 +45,9 @@ func (s *Box) LiveSnapshot() []byte {
 	return s.liveSnapshot
 }
 
-// ApplyLiveConfig applies changes to route rules, route.final, outbounds,
-// DNS servers, DNS rules and HTTPS decryption without recreating the instance. Other changes
+// ApplyLiveConfig applies changes to inbounds other than TUN, route rules,
+// route.final, outbounds, DNS servers, DNS rules and HTTPS decryption without
+// recreating the instance. Other changes
 // are reported as RestartRequired. A non-nil error means nothing was applied.
 func (s *Box) ApplyLiveConfig(ctx context.Context, content []byte, revision int64) (adapter.LiveConfigResult, error) {
 	s.liveAccess.Lock()
@@ -113,7 +114,7 @@ func (s *Box) liveRestartReason(oldOptions, newOptions option.Options) (string, 
 	oldDNS := common.PtrValueOrDefault(oldOptions.DNS)
 	newDNS := common.PtrValueOrDefault(newOptions.DNS)
 	sections := []section{
-		{"inbounds or TUN changed, restart required", oldOptions.Inbounds, newOptions.Inbounds},
+		{"TUN changed, restart required", liveTUNInbounds(oldOptions.Inbounds), liveTUNInbounds(newOptions.Inbounds)},
 		{"endpoints changed, restart required", oldOptions.Endpoints, newOptions.Endpoints},
 		{"services changed, restart required", liveServices(oldOptions.Services), liveServices(newOptions.Services)},
 		{"HTTP clients changed, restart required", oldOptions.HTTPClients, newOptions.HTTPClients},
@@ -139,7 +140,11 @@ func (s *Box) liveRestartReason(oldOptions, newOptions option.Options) (string, 
 			return it.reason, nil
 		}
 	}
-	reason, err := s.ruleSetOverridesRestartReason(oldRoute.RuleSet, newRoute.RuleSet)
+	reason, err := s.inboundRestartReason(oldOptions.Inbounds, newOptions.Inbounds)
+	if err != nil || reason != "" {
+		return reason, err
+	}
+	reason, err = s.ruleSetOverridesRestartReason(oldRoute.RuleSet, newRoute.RuleSet)
 	if err != nil || reason != "" {
 		return reason, err
 	}
@@ -358,6 +363,133 @@ func defaultDNSServerType(options option.DNSOptions) string {
 	return C.DNSTypeLocal
 }
 
+// liveTUNInbounds are the TUN inbounds with the tags they run with; a live
+// apply leaves them untouched.
+func liveTUNInbounds(inbounds []option.Inbound) []option.Inbound {
+	var tunInbounds []option.Inbound
+	for i, inboundOptions := range inbounds {
+		if inboundOptions.Type != C.TypeTun {
+			continue
+		}
+		inboundOptions.Tag = inboundTag(i, inboundOptions)
+		tunInbounds = append(tunInbounds, inboundOptions)
+	}
+	return tunInbounds
+}
+
+// liveInboundChanges are the inbounds other than TUN that a live apply
+// closes and creates. A changed inbound is closed and created again.
+type liveInboundChanges struct {
+	// order is the tags of the new inbounds.
+	order   []string
+	options map[string]option.Inbound
+	// created is the tags of the inbounds to create.
+	created map[string]bool
+	// removed is the tags of the running inbounds to close, in their order.
+	removed    []string
+	oldOptions map[string]option.Inbound
+}
+
+func (s *Box) inboundChanges(oldInbounds, newInbounds []option.Inbound) (liveInboundChanges, error) {
+	changes := liveInboundChanges{
+		options:    make(map[string]option.Inbound),
+		created:    make(map[string]bool),
+		oldOptions: make(map[string]option.Inbound),
+	}
+	oldContent := make(map[string][]byte)
+	var oldOrder []string
+	for i, inboundOptions := range oldInbounds {
+		if inboundOptions.Type == C.TypeTun {
+			continue
+		}
+		tag := inboundTag(i, inboundOptions)
+		content, err := json.MarshalContext(s.ctx, &inboundOptions)
+		if err != nil {
+			return liveInboundChanges{}, err
+		}
+		oldOrder = append(oldOrder, tag)
+		oldContent[tag] = content
+		changes.oldOptions[tag] = inboundOptions
+	}
+	tags := make(map[string]bool)
+	for i, inboundOptions := range newInbounds {
+		tag := inboundTag(i, inboundOptions)
+		if tags[tag] {
+			return liveInboundChanges{}, E.New("duplicate inbound tag: ", tag)
+		}
+		tags[tag] = true
+		if inboundOptions.Type == C.TypeTun {
+			continue
+		}
+		changes.order = append(changes.order, tag)
+		changes.options[tag] = inboundOptions
+		content, err := json.MarshalContext(s.ctx, &inboundOptions)
+		if err != nil {
+			return liveInboundChanges{}, err
+		}
+		if !bytes.Equal(oldContent[tag], content) {
+			changes.created[tag] = true
+		}
+	}
+	for _, tag := range oldOrder {
+		if _, loaded := changes.options[tag]; !loaded || changes.created[tag] {
+			changes.removed = append(changes.removed, tag)
+		}
+	}
+	return changes, nil
+}
+
+// inboundRestartReason asks for a restart when a managed Shadowsocks inbound
+// would be closed: the service that manages its users keeps the running one.
+func (s *Box) inboundRestartReason(oldInbounds, newInbounds []option.Inbound) (string, error) {
+	changes, err := s.inboundChanges(oldInbounds, newInbounds)
+	if err != nil {
+		return "", err
+	}
+	for _, tag := range changes.removed {
+		current, loaded := s.inbound.Get(tag)
+		if !loaded {
+			continue
+		}
+		if _, isManaged := current.(adapter.ManagedSSMServer); isManaged {
+			return "managed Shadowsocks inbound " + tag + " changed, restart required", nil
+		}
+	}
+	return "", nil
+}
+
+// restoreInbounds starts again the inbounds that a failed live apply closed.
+func (s *Box) restoreInbounds(tags []string, options map[string]option.Inbound) {
+	for _, tag := range tags {
+		inboundOptions := options[tag]
+		staging := s.inbound.NewStaging(s.logger)
+		err := staging.Create(
+			s.ctx,
+			s.router,
+			s.logFactory.NewLogger(F.ToString("inbound/", inboundOptions.Type, "[", tag, "]")),
+			tag,
+			inboundOptions.Type,
+			inboundOptions.Options,
+		)
+		if err == nil {
+			err = staging.Start()
+		}
+		if err != nil {
+			staging.Discard()
+			s.logger.Error(E.Cause(err, "live apply: restore inbound[", tag, "]"))
+			continue
+		}
+		staging.Commit()
+	}
+}
+
+func inboundTag(index int, options option.Inbound) string {
+	if options.Tag != "" {
+		return options.Tag
+	}
+	return F.ToString(index)
+}
+
 func outboundTag(index int, options option.Outbound) string {
 	if options.Tag != "" {
 		return options.Tag
@@ -375,6 +507,11 @@ func dnsServerTag(index int, options option.DNSServerOptions) string {
 func (s *Box) applyLive(oldOptions, newOptions option.Options) error {
 	newRoute := common.PtrValueOrDefault(newOptions.Route)
 	newDNS := common.PtrValueOrDefault(newOptions.DNS)
+
+	inboundChanges, err := s.inboundChanges(oldOptions.Inbounds, newOptions.Inbounds)
+	if err != nil {
+		return err
+	}
 
 	oldOutbounds := make(map[string][]byte)
 	for i, outboundOptions := range oldOptions.Outbounds {
@@ -494,6 +631,7 @@ func (s *Box) applyLive(oldOptions, newOptions option.Options) error {
 	stagingCtx := service.ExtendContext(s.ctx)
 	stagingCtx = service.ContextWith[adapter.OutboundManager](stagingCtx, outboundStaging.View())
 	stagingCtx = service.ContextWith[adapter.DNSTransportManager](stagingCtx, transportStaging.View())
+	inboundStaging := s.inbound.NewStaging(s.logger)
 	var (
 		routeRules []adapter.Rule
 		dnsRules   *dns.PreparedRules
@@ -509,6 +647,8 @@ func (s *Box) applyLive(oldOptions, newOptions option.Options) error {
 		dnsRules.Close()
 		outboundStaging.Discard()
 		transportStaging.Discard()
+		inboundStaging.Discard()
+		s.restoreInbounds(inboundStaging.Closed(), inboundChanges.oldOptions)
 	}()
 	for tag := range removedServers {
 		transportStaging.Remove(tag)
@@ -552,7 +692,24 @@ func (s *Box) applyLive(oldOptions, newOptions option.Options) error {
 			return E.Cause(err, "initialize outbound[", tag, "]")
 		}
 	}
-	err := outboundStaging.Start()
+	for _, tag := range inboundChanges.order {
+		if !inboundChanges.created[tag] {
+			continue
+		}
+		inboundOptions := inboundChanges.options[tag]
+		err = inboundStaging.Create(
+			stagingCtx,
+			s.router,
+			s.logFactory.NewLogger(F.ToString("inbound/", inboundOptions.Type, "[", tag, "]")),
+			tag,
+			inboundOptions.Type,
+			inboundOptions.Options,
+		)
+		if err != nil {
+			return E.Cause(err, "initialize inbound[", tag, "]")
+		}
+	}
+	err = outboundStaging.Start()
 	if err != nil {
 		return E.Cause(err, "start outbounds")
 	}
@@ -608,6 +765,16 @@ func (s *Box) applyLive(oldOptions, newOptions option.Options) error {
 	if err != nil {
 		return E.Cause(err, "reload scripts")
 	}
+	// The inbounds that go close before their rules do, and the new ones
+	// listen now, so that a listen failure fails the apply; their connections
+	// wait for inboundStaging.Commit, after the new rules are in place.
+	for _, tag := range inboundChanges.removed {
+		inboundStaging.Remove(tag)
+	}
+	err = inboundStaging.Start()
+	if err != nil {
+		return E.Cause(err, "start inbounds")
+	}
 	rollbackRuleSets, err := s.reloadRuleSets(common.PtrValueOrDefault(oldOptions.Route).RuleSet, newRoute.RuleSet)
 	if err != nil {
 		return err
@@ -624,6 +791,10 @@ func (s *Box) applyLive(oldOptions, newOptions option.Options) error {
 	retiredTransports := transportStaging.Commit()
 	oldRouteRules := s.router.SwapRules(routeRules)
 	s.dnsRouter.ClearCache()
+	inboundStaging.Commit()
+	if len(inboundChanges.removed) > 0 || len(inboundChanges.created) > 0 {
+		s.logger.Info("live apply: closed ", len(inboundChanges.removed), " and started ", len(inboundChanges.created), " inbound(s)")
+	}
 	s.referenceManager.Reload(newOptions)
 	time.AfterFunc(liveRuleCloseDelay, func() {
 		for _, rule := range oldRouteRules {
