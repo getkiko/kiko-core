@@ -28,7 +28,7 @@ icon: material/alert-decagram
 
 #### refuse_local
 
-Refuse destinations that are this computer: `127.0.0.0/8`, `0.0.0.0/8`, `::1`, `::` (IPv4-mapped forms included) and every address of its network interfaces, link-local ones included. Domain names are checked after they are resolved, and every UDP packet is checked. The interface addresses follow network changes. Other hosts of the local network stay reachable.
+Refuse destinations that are this computer: `127.0.0.0/8`, `0.0.0.0/8`, `::1`, `::` (IPv4-mapped forms included), multicast and every address of its network interfaces, link-local ones included (with a zone, only on that interface). Domain names are checked after they are resolved, and every UDP packet is checked. The interface addresses follow network changes. Other hosts of the local network stay reachable.
 
 #### override_address
 

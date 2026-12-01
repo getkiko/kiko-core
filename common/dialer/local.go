@@ -7,11 +7,17 @@ import (
 	"time"
 
 	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing/common/buf"
+	"github.com/sagernet/sing/common/bufio"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 )
 
-var _ ParallelInterfaceDialer = (*addressRefusingDialer)(nil)
+var (
+	_ ParallelInterfaceDialer = (*addressRefusingDialer)(nil)
+	_ N.NetPacketConn         = (*addressRefusingPacketConn)(nil)
+)
 
 // IsLoopbackOrUnspecified reports whether addr is in 127.0.0.0/8, 0.0.0.0/8,
 // ::1/128 or ::/128, IPv4-mapped forms included.
@@ -73,7 +79,7 @@ func (d *addressRefusingDialer) ListenPacket(ctx context.Context, destination M.
 	if err != nil {
 		return nil, err
 	}
-	return &addressRefusingPacketConn{conn, d}, nil
+	return newAddressRefusingPacketConn(conn, d), nil
 }
 
 func (d *addressRefusingDialer) ListenSerialInterfacePacket(ctx context.Context, destination M.Socksaddr, strategy *C.NetworkStrategy, interfaceType []C.InterfaceType, fallbackInterfaceType []C.InterfaceType, fallbackDelay time.Duration) (net.PacketConn, error) {
@@ -87,7 +93,7 @@ func (d *addressRefusingDialer) ListenSerialInterfacePacket(ctx context.Context,
 	if err != nil {
 		return nil, err
 	}
-	return &addressRefusingPacketConn{conn, d}, nil
+	return newAddressRefusingPacketConn(conn, d), nil
 }
 
 func (d *addressRefusingDialer) Upstream() any {
@@ -95,10 +101,15 @@ func (d *addressRefusingDialer) Upstream() any {
 }
 
 // addressRefusingPacketConn checks each packet: an unconnected socket sends
-// to any destination.
+// to any destination. Reads go to the socket's own read waiters; writes
+// stay here.
 type addressRefusingPacketConn struct {
-	net.PacketConn
+	N.NetPacketConn
 	dialer *addressRefusingDialer
+}
+
+func newAddressRefusingPacketConn(conn net.PacketConn, dialer *addressRefusingDialer) *addressRefusingPacketConn {
+	return &addressRefusingPacketConn{bufio.NewPacketConn(conn), dialer}
 }
 
 func (c *addressRefusingPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
@@ -106,5 +117,22 @@ func (c *addressRefusingPacketConn) WriteTo(p []byte, addr net.Addr) (int, error
 	if err != nil {
 		return 0, err
 	}
-	return c.PacketConn.WriteTo(p, addr)
+	return c.NetPacketConn.WriteTo(p, addr)
+}
+
+func (c *addressRefusingPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
+	err := c.dialer.check(destination)
+	if err != nil {
+		buffer.Release()
+		return err
+	}
+	return c.NetPacketConn.WritePacket(buffer, destination)
+}
+
+func (c *addressRefusingPacketConn) Upstream() any {
+	return c.NetPacketConn
+}
+
+func (c *addressRefusingPacketConn) ReaderReplaceable() bool {
+	return true
 }

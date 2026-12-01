@@ -2,6 +2,7 @@ package box_test
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/netip"
 	"strconv"
@@ -11,6 +12,8 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/dialer"
+	"github.com/sagernet/sing/common/buf"
+	"github.com/sagernet/sing/common/bufio"
 	"github.com/sagernet/sing/common/control"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -99,21 +102,46 @@ func TestDirectRefuseLocal(t *testing.T) {
 	for _, destination := range []string{"loop.test", "loop6.test", "127.0.0.1", "127.1.2.3", "::ffff:127.0.0.1", "0.0.0.0", "::1", "::"} {
 		requireRefusedLocal(t, outbound, M.ParseSocksaddrHostPort(destination, uint16(port)))
 	}
+	// Multicast.
+	for _, destination := range []string{"224.0.0.251", "239.255.255.250", "ff02::fb"} {
+		requireRefusedLocal(t, outbound, M.ParseSocksaddrHostPort(destination, 5353))
+	}
 	// Every interface address of this computer: LAN, bridges, tunnels, and
 	// IPv6 link-local ones.
 	local := localAddresses(t)
-	require.NotEmpty(t, local)
-	for _, addr := range local {
-		requireRefusedLocal(t, outbound, M.SocksaddrFrom(addr, uint16(port)))
-	}
-	// UDP: an unconnected socket refuses each packet to this computer.
+	t.Run("interfaces", func(t *testing.T) {
+		if len(local) == 0 {
+			t.Skip("no interface address but loopback")
+		}
+		for _, addr := range local {
+			requireRefusedLocal(t, outbound, M.SocksaddrFrom(addr, uint16(port)))
+		}
+	})
+	// UDP: an unconnected socket refuses each packet to this computer, as
+	// net.PacketConn and as N.PacketConn.
 	packetConn, err := outbound.ListenPacket(context.Background(), M.ParseSocksaddr("192.0.2.1:53"))
 	require.NoError(t, err)
 	defer packetConn.Close()
 	_, err = packetConn.WriteTo([]byte("ping"), &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 53})
 	require.ErrorContains(t, err, refusedLocal)
-	_, err = packetConn.WriteTo([]byte("ping"), net.UDPAddrFromAddrPort(netip.AddrPortFrom(local[0], 53)))
+	// The outbound itself, without the detour's pinning wrapper.
+	direct, _ := instance.Outbound().Outbound("d")
+	directPacketConn, err := direct.ListenPacket(context.Background(), M.ParseSocksaddr("192.0.2.1:53"))
+	require.NoError(t, err)
+	defer directPacketConn.Close()
+	natPacketConn, isPacketConn := directPacketConn.(N.PacketConn)
+	require.True(t, isPacketConn)
+	err = natPacketConn.WritePacket(buf.As([]byte("ping")), M.ParseSocksaddr("127.0.0.1:53"))
 	require.ErrorContains(t, err, refusedLocal)
+	// Reads take the read waiter that they take without refuse_local.
+	readWaiter, _ := bufio.CreatePacketReadWaiter(natPacketConn)
+	_, plainInstance := startLiveBox(t, directLocalConfig(false))
+	plainDirect, _ := plainInstance.Outbound().Outbound("d")
+	plainPacketConn, err := plainDirect.ListenPacket(context.Background(), M.ParseSocksaddr("192.0.2.1:53"))
+	require.NoError(t, err)
+	defer plainPacketConn.Close()
+	plainReadWaiter, _ := bufio.CreatePacketReadWaiter(bufio.NewPacketConn(plainPacketConn))
+	require.Equal(t, fmt.Sprintf("%T", plainReadWaiter), fmt.Sprintf("%T", readWaiter))
 	_, err = outbound.ListenPacket(context.Background(), M.ParseSocksaddr("127.0.0.1:53"))
 	require.ErrorContains(t, err, refusedLocal)
 
@@ -125,17 +153,35 @@ func TestDirectRefuseLocal(t *testing.T) {
 		}
 	}
 
-	// An address that an interface gains later is refused.
+	// An address that an interface gains later is refused; a link-local one
+	// with a zone only on that interface.
 	finder := service.FromContext[adapter.NetworkManager](ctx).InterfaceFinder()
-	interfaces := finder.Interfaces()
 	added := netip.MustParseAddr("192.0.2.77")
+	linkLocal := netip.MustParseAddr("fe80::7:7")
 	requireNotRefusedLocal(t, outbound, M.SocksaddrFrom(added, 9))
-	finder.(*control.DefaultInterfaceFinder).UpdateInterfaces(append(append([]control.Interface(nil), interfaces...), control.Interface{
-		Index: 9999, Name: "test0", Addresses: []netip.Prefix{netip.PrefixFrom(added, 24)},
+	finder.(*control.DefaultInterfaceFinder).UpdateInterfaces(append(append([]control.Interface(nil), finder.Interfaces()...), control.Interface{
+		Index: 9999, Name: "test0", Addresses: []netip.Prefix{netip.PrefixFrom(added, 24), netip.PrefixFrom(linkLocal, 64)},
 	}))
-	requireRefusedLocal(t, outbound, M.SocksaddrFrom(added, 9))
-	finder.(*control.DefaultInterfaceFinder).UpdateInterfaces(interfaces)
-	requireNotRefusedLocal(t, outbound, M.SocksaddrFrom(added, 9))
+	eventuallyRefusedLocal(t, outbound, M.SocksaddrFrom(added, 9), true)
+	for _, zone := range []string{"", "test0", "9999"} {
+		requireRefusedLocal(t, outbound, M.SocksaddrFrom(linkLocal.WithZone(zone), 9))
+	}
+	// The same link-local address on another link is another host.
+	requireNotRefusedLocal(t, outbound, M.SocksaddrFrom(linkLocal.WithZone("other0"), 9))
+	// The interface monitor reads the interfaces with Update on network
+	// changes: the injected interface is gone again.
+	require.NoError(t, finder.Update())
+	eventuallyRefusedLocal(t, outbound, M.SocksaddrFrom(added, 9), false)
+}
+
+// eventuallyRefusedLocal waits until dialing destination is refused, or is
+// not: the interface finder's callbacks need not run synchronously.
+func eventuallyRefusedLocal(t *testing.T, outbound N.Dialer, destination M.Socksaddr, refused bool) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		err := dialDirect(t, outbound, destination)
+		return (err != nil && strings.Contains(err.Error(), refusedLocal)) == refused
+	}, 5*time.Second, 10*time.Millisecond, destination.String())
 }
 
 func containsAddr(addresses []netip.Addr, addr netip.Addr) bool {
@@ -173,6 +219,10 @@ func TestLiveApplyDirectRefuseLocal(t *testing.T) {
 	current, _ := instance.Outbound().Outbound("d")
 	require.NotSame(t, old, current)
 	requireRefusedLocal(t, outbound, destination)
+	// The new outbound knows this computer's interface addresses.
+	if local := localAddresses(t); len(local) > 0 {
+		requireRefusedLocal(t, outbound, M.SocksaddrFrom(local[0], uint16(port)))
+	}
 }
 
 // Connections routed to the outbound: the name resolved by the outbound,

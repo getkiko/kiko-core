@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/netip"
 	"reflect"
+	"strconv"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -46,7 +47,8 @@ type Outbound struct {
 	fallbackDelay  time.Duration
 	isEmpty        bool
 	refuseLocal    bool
-	// localAddresses are the addresses of this computer's interfaces.
+	// localAddresses are the addresses of this computer's interfaces;
+	// link-local IPv6 ones also with the interface's name and index as zone.
 	localAddresses common.TypedValue[map[netip.Addr]struct{}]
 	myAddresses    common.TypedValue[[]netip.Prefix]
 	icmpPort       *ping.Port
@@ -151,6 +153,9 @@ func (h *Outbound) fetchMyAddresses() {
 // network manager's interface finder knows, which it updates on every
 // network change.
 func (h *Outbound) watchLocalAddresses(scope *adapter.Scope) {
+	if h.network.InterfaceMonitor() == nil {
+		h.logger.Warn("no network monitor: the addresses that refuse_local refuses will not follow network changes")
+	}
 	finder := h.network.InterfaceFinder()
 	if len(finder.Interfaces()) == 0 {
 		// No interface monitor has filled the finder yet.
@@ -171,18 +176,28 @@ func (h *Outbound) updateLocalAddresses(interfaces []control.Interface) {
 	addresses := make(map[netip.Addr]struct{})
 	for _, networkInterface := range interfaces {
 		for _, prefix := range networkInterface.Addresses {
-			addresses[prefix.Addr().Unmap().WithZone("")] = struct{}{}
+			addr := prefix.Addr().Unmap().WithZone("")
+			addresses[addr] = struct{}{}
+			if addr.Is6() && addr.IsLinkLocalUnicast() {
+				addresses[addr.WithZone(networkInterface.Name)] = struct{}{}
+				addresses[addr.WithZone(strconv.Itoa(networkInterface.Index))] = struct{}{}
+			}
 		}
 	}
 	h.localAddresses.Store(addresses)
 }
 
 // isLocalAddress reports whether addr is this computer: loopback,
-// unspecified or an address of one of its interfaces.
+// unspecified, multicast or an address of one of its interfaces. A
+// link-local IPv6 address with a zone is this computer only on that
+// interface: the same address on another link is another host.
 func (h *Outbound) isLocalAddress(addr netip.Addr) bool {
-	addr = addr.Unmap().WithZone("")
-	if dialer.IsLoopbackOrUnspecified(addr) {
+	addr = addr.Unmap()
+	if dialer.IsLoopbackOrUnspecified(addr) || addr.IsMulticast() {
 		return true
+	}
+	if !addr.Is6() || !addr.IsLinkLocalUnicast() || addr.Zone() == "" {
+		addr = addr.WithZone("")
 	}
 	_, isLocal := h.localAddresses.Load()[addr]
 	return isLocal
