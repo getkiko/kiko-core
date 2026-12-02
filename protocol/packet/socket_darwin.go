@@ -12,20 +12,19 @@ import (
 const kauthNone = ^uint32(0) - 100
 
 // becomeUser gives the calling thread, locked, the identity of uid and
-// gid: pthread_setugid_np's settid.
-func becomeUser(uid, gid int) error {
+// gid (pthread_setugid_np's settid), and restore gives it the process's
+// back.
+func becomeUser(uid, gid int) (restore func() error, err error) {
+	restore = func() error {
+		if _, _, errno := unix.Syscall(unix.SYS_SETTID, uintptr(kauthNone), uintptr(kauthNone), 0); errno != 0 {
+			return errno
+		}
+		return nil
+	}
 	if _, _, errno := unix.Syscall(unix.SYS_SETTID, uintptr(uid), uintptr(gid), 0); errno != 0 {
-		return errno
+		return nil, errno
 	}
-	return nil
-}
-
-// becomeRoot gives the calling thread the process's identity again.
-func becomeRoot() error {
-	if _, _, errno := unix.Syscall(unix.SYS_SETTID, uintptr(kauthNone), uintptr(kauthNone), 0); errno != 0 {
-		return errno
-	}
-	return nil
+	return restore, nil
 }
 
 // peerUID is the user of conn's peer.

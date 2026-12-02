@@ -59,6 +59,32 @@ var listening struct {
 	paths map[string]bool
 }
 
+// replaceLeftover removes a socket left at path that nothing answers:
+// dialling it is refused or finds nothing; it fails for anything else at
+// the path, a socket that answers and any other dial error.
+func replaceLeftover(path string) error {
+	left, err := os.Lstat(path)
+	if err != nil {
+		return nil
+	}
+	if left.Mode()&os.ModeSocket == 0 {
+		return E.New("not a socket")
+	}
+	conn, err := net.DialTimeout("unix", path, time.Second)
+	switch {
+	case err == nil:
+		conn.Close()
+		return E.New("the socket is in use")
+	case errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ENOENT):
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	default:
+		return E.Cause(err, "the socket left there")
+	}
+}
+
 // listen listens on path, a socket in a real folder no other user may
 // write to. Run as root, it binds as the folder's owner, so the socket is
 // the owner's from the start and nothing is done to the path after it is
@@ -92,30 +118,14 @@ func listen(path string, device *device, logger log.ContextLogger) (*server, err
 		delete(listening.paths, path)
 		listening.Unlock()
 	}
-	if left, err := os.Lstat(path); err == nil {
-		if left.Mode()&os.ModeSocket == 0 {
-			release()
-			return nil, E.New("listen ", path, ": not a socket")
-		}
-		conn, err := net.DialTimeout("unix", path, time.Second)
-		switch {
-		case err == nil:
-			conn.Close()
-			release()
-			return nil, E.New("listen ", path, ": the socket is in use")
-		case errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ENOENT):
-			_ = os.Remove(path)
-		default:
-			release()
-			return nil, E.Cause(err, "listen ", path, ": the socket left there")
-		}
-	}
-	listener, owner, err := bindSocket(path, info)
+	listener, owner, unlink, err := bindSocket(path, info)
 	if err != nil {
 		release()
 		return nil, E.Cause(err, "listen ", path)
 	}
-	listener.SetUnlinkOnClose(true)
+	// A socket bound as the folder's owner stays when the inbound closes:
+	// root removes nothing at the path, and the next start replaces it.
+	listener.SetUnlinkOnClose(unlink)
 	s := &server{path: path, device: device, logger: logger, listener: listener, owner: owner, conns: map[net.Conn]bool{}}
 	s.done.Add(1)
 	go s.accept()

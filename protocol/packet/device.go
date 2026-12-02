@@ -126,7 +126,8 @@ func (d *device) send(parts [][]byte) (int, error) {
 		return n, nil
 	}
 	large := n > int(d.mtu)
-	if large && (header.IPVersion(head[:headLength]) != header.IPv4Version || headLength < header.IPv4MinimumSize ||
+	// forwarded saw a whole IPv4 or IPv6 header.
+	if large && (header.IPVersion(head[:headLength]) != header.IPv4Version ||
 		header.IPv4(head[:headLength]).Flags()&header.IPv4FlagDontFragment != 0) {
 		return n, nil
 	}

@@ -25,18 +25,28 @@ func bindIdentity(euid, folderUID, folderGID int) (uid, gid int, as bool) {
 	return folderUID, folderGID, true
 }
 
-// bindSocket listens on path in folder, as bindIdentity says, and is the
-// user the socket belongs to. The socket's mode is the process's umask's;
-// the peers are told by their user, which must be that one or root.
-func bindSocket(path string, folder os.FileInfo) (*net.UnixListener, int, error) {
+// bindSocket replaces a socket left at path (replaceLeftover) and
+// listens on it in folder, as bindIdentity says; it is the user the
+// socket belongs to and whether the socket goes with the listener. As the
+// folder's owner, both steps run on a thread of the owner's identity, and
+// the socket stays when the listener closes: root does nothing at the
+// path. The socket's mode is the process's umask's; the peers are told by
+// their user, which must be that one or root.
+func bindSocket(path string, folder os.FileInfo) (*net.UnixListener, int, bool, error) {
 	euid := os.Geteuid()
 	uid, gid, as := 0, 0, false
 	if stat, ok := folder.Sys().(*syscall.Stat_t); ok {
 		uid, gid, as = bindIdentity(euid, int(stat.Uid), int(stat.Gid))
 	}
+	bind := func() (*net.UnixListener, error) {
+		if err := replaceLeftover(path); err != nil {
+			return nil, err
+		}
+		return net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	}
 	if !as {
-		listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
-		return listener, euid, err
+		listener, err := bind()
+		return listener, euid, true, err
 	}
 	type result struct {
 		listener *net.UnixListener
@@ -44,28 +54,29 @@ func bindSocket(path string, folder os.FileInfo) (*net.UnixListener, int, error)
 	}
 	done := make(chan result, 1)
 	go func() {
-		// The thread takes the folder owner's identity for the bind
-		// alone; a thread that cannot become root again is left locked,
+		// The thread takes the folder owner's identity for these steps
+		// alone; a thread that cannot take its own back is left locked,
 		// so that it ends with the goroutine.
 		runtime.LockOSThread()
-		if err := becomeUser(uid, gid); err != nil {
-			if becomeRoot() == nil {
+		restore, err := becomeUser(uid, gid)
+		if err != nil {
+			if restore != nil && restore() == nil {
 				runtime.UnlockOSThread()
 			}
 			done <- result{err: err}
 			return
 		}
-		listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
-		if rootErr := becomeRoot(); rootErr != nil {
+		listener, err := bind()
+		if restoreErr := restore(); restoreErr != nil {
 			if listener != nil {
 				listener.Close()
 			}
-			done <- result{err: rootErr}
+			done <- result{err: restoreErr}
 			return
 		}
 		runtime.UnlockOSThread()
 		done <- result{listener, err}
 	}()
 	r := <-done
-	return r.listener, uid, r.err
+	return r.listener, uid, false, r.err
 }

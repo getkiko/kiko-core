@@ -11,8 +11,8 @@ import (
 // which the inbound requires.
 const supported = false
 
-func bindSocket(string, os.FileInfo) (*net.UnixListener, int, error) {
-	return nil, 0, errUnsupported
+func bindSocket(string, os.FileInfo) (*net.UnixListener, int, bool, error) {
+	return nil, 0, false, errUnsupported
 }
 
 func peerUID(*net.UnixConn) (int, bool) { return 0, false }
