@@ -3,6 +3,8 @@
 package packet
 
 import (
+	"encoding/binary"
+	"net/netip"
 	"os"
 	"sync"
 
@@ -26,6 +28,8 @@ type device struct {
 	access   sync.RWMutex
 	peer     *peer
 	endpoint *endpoint
+	// closed is set once the inbound closes: no peer is live after.
+	closed bool
 }
 
 func newDevice(mtu uint32) *device { return &device{mtu: mtu} }
@@ -54,13 +58,31 @@ func (d *device) NewEndpoint() (stack.LinkEndpoint, stack.NICOptions, error) {
 	return e, stack.NICOptions{}, nil
 }
 
-// setPeer makes p the live peer, closing the one before.
+// setPeer makes p the live peer, closing the one before; once the device
+// is closed it closes p instead.
 func (d *device) setPeer(p *peer) {
 	d.access.Lock()
+	if d.closed {
+		d.access.Unlock()
+		p.close()
+		return
+	}
 	old := d.peer
 	d.peer = p
 	d.access.Unlock()
 	if old != nil && old != p {
+		old.close()
+	}
+}
+
+// close leaves no live peer, now and after.
+func (d *device) close() {
+	d.access.Lock()
+	d.closed = true
+	old := d.peer
+	d.peer = nil
+	d.access.Unlock()
+	if old != nil {
 		old.close()
 	}
 }
@@ -74,9 +96,12 @@ func (d *device) dropPeer(p *peer) {
 	d.access.Unlock()
 }
 
-// send queues a packet, given in parts, to the live peer as one frame;
-// it is dropped without a peer, when too large or when the peer's queue
-// is full.
+// send queues a packet, given in parts, to the live peer: one frame, or
+// one per fragment of an IPv4 packet larger than the MTU. It is dropped
+// without a peer, when it goes to a multicast, broadcast or link-local
+// address (nothing the peer's network routes), when it is IPv6 or may
+// not be fragmented and is larger than the MTU, and when the peer's
+// queue is full.
 func (d *device) send(parts [][]byte) (int, error) {
 	n := 0
 	for _, part := range parts {
@@ -89,12 +114,90 @@ func (d *device) send(parts [][]byte) (int, error) {
 		return n, nil
 	}
 	frame := make([]byte, 2, 2+n)
-	frame[0], frame[1] = byte(n>>8), byte(n)
+	binary.BigEndian.PutUint16(frame, uint16(n))
 	for _, part := range parts {
 		frame = append(frame, part...)
 	}
-	p.enqueue(frame)
+	packet := frame[2:]
+	if !forwarded(packet) {
+		return n, nil
+	}
+	if n <= int(d.mtu) {
+		p.enqueue(frame)
+		return n, nil
+	}
+	if header.IPVersion(packet) != header.IPv4Version {
+		return n, nil
+	}
+	ip := header.IPv4(packet)
+	if !ip.IsValid(len(packet)) || ip.Flags()&header.IPv4FlagDontFragment != 0 {
+		return n, nil
+	}
+	fragments, ok := fragmentIPv4Packet(ip, d.mtu)
+	if !ok {
+		return n, nil
+	}
+	for _, fragment := range fragments {
+		p.enqueue(fragment)
+	}
 	return n, nil
+}
+
+// forwarded reports whether packet goes to an address the peer's network
+// routes: not a multicast, broadcast or link-local one.
+func forwarded(packet []byte) bool {
+	switch header.IPVersion(packet) {
+	case header.IPv4Version:
+		if len(packet) < header.IPv4MinimumSize {
+			return false
+		}
+		destination := netip.AddrFrom4([4]byte(packet[16:20]))
+		return !destination.IsMulticast() && !destination.IsLinkLocalUnicast() && destination.As4()[0] < 240
+	case header.IPv6Version:
+		if len(packet) < header.IPv6MinimumSize {
+			return false
+		}
+		destination := netip.AddrFrom16([16]byte(packet[24:40]))
+		return !destination.IsMulticast() && !destination.IsLinkLocalUnicast()
+	}
+	return false
+}
+
+// fragmentIPv4Packet is packet in fragments no larger than mtu, each a
+// frame: sing-tun's fragmentIPv4Packet (flow_mtu.go), writing the frames'
+// lengths.
+func fragmentIPv4Packet(packet header.IPv4, mtu uint32) ([][]byte, bool) {
+	headerLength := int(packet.HeaderLength())
+	if headerLength < header.IPv4MinimumSize || headerLength >= len(packet) {
+		return nil, false
+	}
+	payload := packet[headerLength:]
+	maxFragmentPayload := (int(mtu) - headerLength) &^ 7
+	if maxFragmentPayload <= 0 {
+		return nil, false
+	}
+	baseOffset := packet.FragmentOffset()
+	originalMore := packet.Flags()&header.IPv4FlagMoreFragments != 0
+	baseFlags := packet.Flags() &^ header.IPv4FlagMoreFragments
+	frames := make([][]byte, 0, (len(payload)+maxFragmentPayload-1)/maxFragmentPayload)
+	for start := 0; start < len(payload); start += maxFragmentPayload {
+		end := min(start+maxFragmentPayload, len(payload))
+		frame := make([]byte, 2+headerLength+end-start)
+		binary.BigEndian.PutUint16(frame, uint16(len(frame)-2))
+		fragment := header.IPv4(frame[2:])
+		copy(fragment, packet[:headerLength])
+		copy(fragment[headerLength:], payload[start:end])
+		flags := baseFlags
+		if originalMore || end < len(payload) {
+			flags |= header.IPv4FlagMoreFragments
+		}
+		fragment.SetFlagsFragmentOffset(flags, baseOffset+uint16(start))
+		fragment.SetTotalLength(uint16(len(fragment)))
+		fragment.SetChecksum(0)
+		fragment.SetChecksum(^fragment.CalculateChecksum())
+		frames = append(frames, frame)
+	}
+	return frames, true
 }
 
 // deliver hands a packet of the peer to the stack.

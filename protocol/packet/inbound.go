@@ -29,6 +29,8 @@ import (
 // DefaultMTU is the MTU of an inbound without one.
 const DefaultMTU = 1500
 
+var errUnsupported = E.New("the packet inbound is not supported on this platform")
+
 func RegisterInbound(registry *inbound.Registry) {
 	inbound.Register[option.PacketInboundOptions](registry, C.TypePacket, NewInbound)
 }
@@ -49,6 +51,9 @@ type Inbound struct {
 
 // NewInbound is the packet inbound of options; it listens once started.
 func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.PacketInboundOptions) (adapter.Inbound, error) {
+	if !supported {
+		return nil, errUnsupported
+	}
 	if options.Listen == "" {
 		return nil, E.New("missing listen path")
 	}
@@ -66,6 +71,9 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		} else {
 			tunOptions.Inet6Address = append(tunOptions.Inet6Address, prefix)
 		}
+	}
+	if len(tunOptions.Inet6Address) > 0 && mtu < 1280 {
+		return nil, E.New("mtu ", mtu, " is below IPv6's 1280")
 	}
 	udpTimeout := time.Duration(options.UDPTimeout)
 	if udpTimeout == 0 {

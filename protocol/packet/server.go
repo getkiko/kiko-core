@@ -10,7 +10,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sync"
 	"time"
 
@@ -48,36 +47,83 @@ type server struct {
 	access sync.Mutex
 	conns  map[net.Conn]bool
 	closed bool
-	done   sync.WaitGroup
+	// done counts the accept loop and the connections served.
+	done sync.WaitGroup
 }
 
-// listen listens on path, replacing a socket left there, readable and
-// writable by its folder's owner alone (0600).
+// listening are the socket paths the process's packet inbounds listen on.
+var listening struct {
+	sync.Mutex
+	paths map[string]bool
+}
+
+// listen listens on path, a socket in a real folder no other user may
+// write to: replacing a socket left there that no longer answers, made
+// readable and writable by the socket alone (0600), then given to the
+// folder's owner without following a link swapped in meanwhile.
 func listen(path string, device *device, logger log.ContextLogger) (*server, error) {
+	path = filepath.Clean(path)
+	folder := filepath.Dir(path)
+	info, err := os.Lstat(folder)
+	switch {
+	case err != nil:
+		return nil, E.Cause(err, "listen ", path)
+	case !info.IsDir():
+		return nil, E.New("listen ", path, ": ", folder, " is not a folder")
+	case info.Mode().Perm()&0o022 != 0:
+		return nil, E.New("listen ", path, ": ", folder, " is writable by other users")
+	}
+	uid, gid, owned := ownerOf(info)
+	listening.Lock()
+	if listening.paths[path] {
+		listening.Unlock()
+		return nil, E.New("listen ", path, ": another packet inbound listens there")
+	}
+	if listening.paths == nil {
+		listening.paths = map[string]bool{}
+	}
+	listening.paths[path] = true
+	listening.Unlock()
+	release := func() {
+		listening.Lock()
+		delete(listening.paths, path)
+		listening.Unlock()
+	}
 	if info, err := os.Lstat(path); err == nil {
 		if info.Mode()&os.ModeSocket == 0 {
+			release()
 			return nil, E.New("listen ", path, ": not a socket")
+		}
+		if conn, err := net.DialTimeout("unix", path, time.Second); err == nil {
+			conn.Close()
+			release()
+			return nil, E.New("listen ", path, ": the socket is in use")
 		}
 		_ = os.Remove(path)
 	}
-	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	listener, err := bindSocket(path)
 	if err != nil {
+		release()
 		return nil, E.Cause(err, "listen ", path)
 	}
 	listener.SetUnlinkOnClose(true)
 	s := &server{path: path, device: device, logger: logger, listener: listener, owner: os.Getuid(), conns: map[net.Conn]bool{}}
-	if err = os.Chmod(path, 0o600); err != nil {
+	fail := func(err error) (*server, error) {
 		listener.Close()
-		return nil, E.Cause(err, "chmod ", path)
+		release()
+		return nil, E.Cause(err, "listen ", path)
 	}
-	if runtime.GOOS != "windows" {
-		if uid, gid, ok := ownerOf(filepath.Dir(path)); ok {
-			if err = os.Chown(path, uid, gid); err == nil {
-				s.owner = uid
-			} else if !os.IsPermission(err) {
-				logger.Warn("chown ", path, ": ", err)
-			}
+	if owned && uid != os.Getuid() {
+		switch err := secureSocket(path, uid, gid); {
+		case err == nil:
+			s.owner = uid
+		case os.IsPermission(err):
+			// Not root: the socket stays the process's user's.
+		default:
+			return fail(err)
 		}
+	} else if err := secureSocket(path, -1, -1); err != nil {
+		return fail(err)
 	}
 	s.done.Add(1)
 	go s.accept()
@@ -98,6 +144,7 @@ func (s *server) accept() {
 			return
 		}
 		s.conns[conn] = true
+		s.done.Add(1)
 		s.access.Unlock()
 		go s.serve(conn)
 	}
@@ -105,13 +152,15 @@ func (s *server) accept() {
 
 // serve serves a peer from its hello until its connection ends.
 func (s *server) serve(conn *net.UnixConn) {
+	defer s.done.Done()
 	defer func() {
 		s.access.Lock()
 		delete(s.conns, conn)
 		s.access.Unlock()
 		conn.Close()
 	}()
-	if uid, ok := peerUID(conn); ok && uid != 0 && uid != s.owner {
+	// The peer's user must be known: the socket's owner or root.
+	if uid, ok := peerUID(conn); !ok || uid != 0 && uid != s.owner {
 		s.logger.Warn("refused peer of user ", uid)
 		return
 	}
@@ -132,23 +181,22 @@ func (s *server) serve(conn *net.UnixConn) {
 		p.close()
 	}()
 	var length [2]byte
-	packet := make([]byte, maxPacket)
 	for {
 		if _, err := io.ReadFull(reader, length[:]); err != nil {
 			return
 		}
-		n := int(binary.BigEndian.Uint16(length[:]))
-		if _, err := io.ReadFull(reader, packet[:n]); err != nil {
+		packet := make([]byte, binary.BigEndian.Uint16(length[:]))
+		if _, err := io.ReadFull(reader, packet); err != nil {
 			return
 		}
-		if n > int(s.device.mtu) {
-			continue
+		if len(packet) <= int(s.device.mtu) {
+			s.device.deliver(packet)
 		}
-		s.device.deliver(append([]byte(nil), packet[:n]...))
 	}
 }
 
-// Close stops listening, closes the peers and removes the socket.
+// Close stops listening, closes the peers, waits for their connections
+// to end and removes the socket.
 func (s *server) Close() error {
 	s.access.Lock()
 	s.closed = true
@@ -159,8 +207,11 @@ func (s *server) Close() error {
 	for conn := range conns {
 		conn.Close()
 	}
-	s.device.setPeer(nil)
+	s.device.close()
 	s.done.Wait()
+	listening.Lock()
+	delete(listening.paths, s.path)
+	listening.Unlock()
 	return err
 }
 

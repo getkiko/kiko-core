@@ -26,6 +26,10 @@ import (
 	"github.com/sagernet/gvisor/pkg/tcpip/stack"
 	"github.com/sagernet/gvisor/pkg/tcpip/transport/tcp"
 	"github.com/sagernet/gvisor/pkg/tcpip/transport/udp"
+	box "github.com/sagernet/sing-box"
+	"github.com/sagernet/sing-box/include"
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/common/json"
 	"github.com/stretchr/testify/require"
 )
 
@@ -144,7 +148,10 @@ func packetConfig(echoPort string, inbounds ...string) string {
   "log": {"disabled": true},
   "dns": {
     "servers": [{"type": "local", "tag": "dns-local"}],
-    "rules": [{"domain": ["probe.test"], "action": "predefined", "rcode": "NXDOMAIN"}],
+    "rules": [
+      {"domain": ["probe.test"], "action": "predefined", "rcode": "NXDOMAIN"},
+      {"domain": ["big.test"], "action": "predefined", "answer": [` + bigAnswer() + `]}
+    ],
     "final": "dns-local"
   },
   "inbounds": [` + strings.Join(inbounds, ",") + `],
@@ -289,4 +296,102 @@ func TestPacketInboundLive(t *testing.T) {
 	}
 	_, err = os.Stat(path)
 	require.True(t, os.IsNotExist(err), err)
+}
+
+// bigAnswer is a DNS answer of about 2.5 KB, more than one packet holds.
+func bigAnswer() string {
+	var records []string
+	for i := range 12 {
+		records = append(records, `"big.test. IN TXT \"`+strings.Repeat(string(rune('a'+i)), 200)+`\""`)
+	}
+	return strings.Join(records, ",")
+}
+
+// A reply larger than the MTU reaches the peer in IPv4 fragments.
+func TestPacketInboundFragments(t *testing.T) {
+	path := packetSocket(t)
+	startLiveBox(t, packetConfig(echoPort(t), packetInbound(path)))
+	p := dialPacket(t, path)
+	udpConn, err := gonet.DialUDP(p.stack, nil, &tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4([4]byte{10, 9, 0, 53}), Port: 53}, ipv4.ProtocolNumber)
+	require.NoError(t, err)
+	defer udpConn.Close()
+	query := new(dns.Msg)
+	query.SetQuestion("big.test.", dns.TypeTXT)
+	query.SetEdns0(4096, false)
+	raw, err := query.Pack()
+	require.NoError(t, err)
+	_, err = udpConn.Write(raw)
+	require.NoError(t, err)
+	require.NoError(t, udpConn.SetReadDeadline(time.Now().Add(5*time.Second)))
+	answer := make([]byte, 8192)
+	n, err := udpConn.Read(answer)
+	require.NoError(t, err)
+	require.Greater(t, n, 1500)
+	var response dns.Msg
+	require.NoError(t, response.Unpack(answer[:n]))
+	require.Len(t, response.Answer, 12)
+}
+
+// The socket's folder must be a real folder no other user writes to; a
+// link at the socket's path, or a socket still answering, is refused.
+func TestPacketInboundListenPath(t *testing.T) {
+	start := func(path string) error {
+		ctx := include.Context(context.Background())
+		options, err := json.UnmarshalExtendedContext[option.Options](ctx, []byte(packetConfig("1", packetInbound(path))))
+		require.NoError(t, err)
+		instance, err := box.New(box.Options{Context: ctx, Options: options})
+		if err != nil {
+			return err
+		}
+		defer instance.Close()
+		return instance.Start()
+	}
+	dir, err := os.MkdirTemp("/tmp", "pkt")
+	require.NoError(t, err)
+	defer os.RemoveAll(dir)
+
+	real := filepath.Join(dir, "real")
+	require.NoError(t, os.Mkdir(real, 0o700))
+	link := filepath.Join(dir, "link")
+	require.NoError(t, os.Symlink(real, link))
+	require.ErrorContains(t, start(filepath.Join(link, "kiko.sock")), "not a folder")
+
+	victim := filepath.Join(dir, "victim")
+	require.NoError(t, os.WriteFile(victim, []byte("x"), 0o644))
+	require.NoError(t, os.Symlink(victim, filepath.Join(real, "kiko.sock")))
+	require.ErrorContains(t, start(filepath.Join(real, "kiko.sock")), "not a socket")
+	info, err := os.Stat(victim)
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o644), info.Mode().Perm())
+	require.NoError(t, os.Remove(filepath.Join(real, "kiko.sock")))
+
+	open := filepath.Join(dir, "open")
+	require.NoError(t, os.Mkdir(open, 0o777))
+	require.NoError(t, os.Chmod(open, 0o777))
+	require.ErrorContains(t, start(filepath.Join(open, "kiko.sock")), "writable by other users")
+
+	busy, err := net.Listen("unix", filepath.Join(real, "kiko.sock"))
+	require.NoError(t, err)
+	require.ErrorContains(t, start(filepath.Join(real, "kiko.sock")), "in use")
+	busy.(*net.UnixListener).SetUnlinkOnClose(false)
+	busy.Close()
+	// A socket left behind that no longer answers is replaced.
+	require.NoError(t, start(filepath.Join(real, "kiko.sock")))
+
+	// Two packet inbounds on one socket, an IPv6 address under 1280.
+	path := filepath.Join(real, "kiko.sock")
+	twice := strings.Replace(packetConfig("1", packetInbound(path), packetInbound(path)), `"tag": "pkt"`, `"tag": "pkt2"`, 1)
+	ctx := include.Context(context.Background())
+	options, err := json.UnmarshalExtendedContext[option.Options](ctx, []byte(twice))
+	require.NoError(t, err)
+	instance, err := box.New(box.Options{Context: ctx, Options: options})
+	require.NoError(t, err)
+	err = instance.Start()
+	instance.Close()
+	require.Error(t, err)
+	small := strings.Replace(packetInbound(path), `"address": ["10.9.0.1/24"]`, `"address": ["fd00::1/64"], "mtu": 1200`, 1)
+	options, err = json.UnmarshalExtendedContext[option.Options](ctx, []byte(packetConfig("1", small)))
+	require.NoError(t, err)
+	_, err = box.New(box.Options{Context: ctx, Options: options})
+	require.ErrorContains(t, err, "1280")
 }

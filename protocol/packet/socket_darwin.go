@@ -4,11 +4,14 @@ package packet
 
 import (
 	"net"
-	"os"
-	"syscall"
 
 	"golang.org/x/sys/unix"
 )
+
+// chmodNoFollow makes path 0600, a link itself rather than its target.
+func chmodNoFollow(path string) error {
+	return unix.Fchmodat(unix.AT_FDCWD, path, 0o600, unix.AT_SYMLINK_NOFOLLOW)
+}
 
 // peerUID is the user of conn's peer.
 func peerUID(conn *net.UnixConn) (int, bool) {
@@ -24,17 +27,4 @@ func peerUID(conn *net.UnixConn) (int, bool) {
 		}
 	})
 	return uid, ok
-}
-
-// ownerOf is the user and group path belongs to.
-func ownerOf(path string) (int, int, bool) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return 0, 0, false
-	}
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !ok {
-		return 0, 0, false
-	}
-	return int(stat.Uid), int(stat.Gid), true
 }
