@@ -2,6 +2,7 @@ package constant
 
 const (
 	TypeTun                = "tun"
+	TypePacket             = "packet"
 	TypeRedirect           = "redirect"
 	TypeTProxy             = "tproxy"
 	TypeDirect             = "direct"
@@ -55,6 +56,8 @@ func ProxyDisplayName(proxyType string) string {
 	switch proxyType {
 	case TypeTun:
 		return "TUN"
+	case TypePacket:
+		return "Packet"
 	case TypeRedirect:
 		return "Redirect"
 	case TypeTProxy:
