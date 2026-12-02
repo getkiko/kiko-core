@@ -113,24 +113,34 @@ func (d *device) send(parts [][]byte) (int, error) {
 	if p == nil || n == 0 || n > maxPacket {
 		return n, nil
 	}
+	// The headers decide before the packet is copied.
+	var head [header.IPv6MinimumSize]byte
+	headLength := 0
+	for _, part := range parts {
+		headLength += copy(head[headLength:], part)
+		if headLength == len(head) {
+			break
+		}
+	}
+	if !forwarded(head[:headLength]) {
+		return n, nil
+	}
+	large := n > int(d.mtu)
+	if large && (header.IPVersion(head[:headLength]) != header.IPv4Version || headLength < header.IPv4MinimumSize ||
+		header.IPv4(head[:headLength]).Flags()&header.IPv4FlagDontFragment != 0) {
+		return n, nil
+	}
 	frame := make([]byte, 2, 2+n)
 	binary.BigEndian.PutUint16(frame, uint16(n))
 	for _, part := range parts {
 		frame = append(frame, part...)
 	}
-	packet := frame[2:]
-	if !forwarded(packet) {
-		return n, nil
-	}
-	if n <= int(d.mtu) {
+	if !large {
 		p.enqueue(frame)
 		return n, nil
 	}
-	if header.IPVersion(packet) != header.IPv4Version {
-		return n, nil
-	}
-	ip := header.IPv4(packet)
-	if !ip.IsValid(len(packet)) || ip.Flags()&header.IPv4FlagDontFragment != 0 {
+	ip := header.IPv4(frame[2:])
+	if !ip.IsValid(n) {
 		return n, nil
 	}
 	fragments, ok := fragmentIPv4Packet(ip, d.mtu)
@@ -165,13 +175,18 @@ func forwarded(packet []byte) bool {
 
 // fragmentIPv4Packet is packet in fragments no larger than mtu, each a
 // frame: sing-tun's fragmentIPv4Packet (flow_mtu.go), writing the frames'
-// lengths.
+// lengths and leaving out any padding after the total length.
 func fragmentIPv4Packet(packet header.IPv4, mtu uint32) ([][]byte, bool) {
 	headerLength := int(packet.HeaderLength())
 	if headerLength < header.IPv4MinimumSize || headerLength >= len(packet) {
 		return nil, false
 	}
-	payload := packet[headerLength:]
+	// The payload ends at the total length, not at padding after it.
+	totalLength := int(packet.TotalLength())
+	if totalLength <= headerLength || totalLength > len(packet) {
+		return nil, false
+	}
+	payload := packet[headerLength:totalLength]
 	maxFragmentPayload := (int(mtu) - headerLength) &^ 7
 	if maxFragmentPayload <= 0 {
 		return nil, false

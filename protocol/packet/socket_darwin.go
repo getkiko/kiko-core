@@ -8,9 +8,24 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// chmodNoFollow makes path 0600, a link itself rather than its target.
-func chmodNoFollow(path string) error {
-	return unix.Fchmodat(unix.AT_FDCWD, path, 0o600, unix.AT_SYMLINK_NOFOLLOW)
+// kauthNone undoes a thread's identity (KAUTH_UID_NONE, KAUTH_GID_NONE).
+const kauthNone = ^uint32(0) - 100
+
+// becomeUser gives the calling thread, locked, the identity of uid and
+// gid: pthread_setugid_np's settid.
+func becomeUser(uid, gid int) error {
+	if _, _, errno := unix.Syscall(unix.SYS_SETTID, uintptr(uid), uintptr(gid), 0); errno != 0 {
+		return errno
+	}
+	return nil
+}
+
+// becomeRoot gives the calling thread the process's identity again.
+func becomeRoot() error {
+	if _, _, errno := unix.Syscall(unix.SYS_SETTID, uintptr(kauthNone), uintptr(kauthNone), 0); errno != 0 {
+		return errno
+	}
+	return nil
 }
 
 // peerUID is the user of conn's peer.

@@ -11,10 +11,8 @@ import (
 // which the inbound requires.
 const supported = false
 
-func bindSocket(string) (*net.UnixListener, error) { return nil, errUnsupported }
-
-func secureSocket(string, int, int) error { return errUnsupported }
+func bindSocket(string, os.FileInfo) (*net.UnixListener, int, error) {
+	return nil, 0, errUnsupported
+}
 
 func peerUID(*net.UnixConn) (int, bool) { return 0, false }
-
-func ownerOf(os.FileInfo) (int, int, bool) { return 0, 0, false }

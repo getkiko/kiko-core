@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -184,9 +185,12 @@ func echoPort(t *testing.T) string {
 func TestPacketInbound(t *testing.T) {
 	path := packetSocket(t)
 	startLiveBox(t, packetConfig(echoPort(t), packetInbound(path)))
-	info, err := os.Stat(path)
+	// The socket is the user's that made it (not root here); who may be a
+	// peer is told by the peer's user.
+	info, err := os.Lstat(path)
 	require.NoError(t, err)
-	require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+	require.NotZero(t, info.Mode()&os.ModeSocket)
+	require.Equal(t, uint32(os.Getuid()), info.Sys().(*syscall.Stat_t).Uid)
 
 	p := dialPacket(t, path)
 	p.echo(t, [4]byte{198, 18, 5, 5}, 7)

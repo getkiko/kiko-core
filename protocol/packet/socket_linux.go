@@ -8,9 +8,22 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// chmodNoFollow leaves the mode the umask gave the socket (0600): Linux
-// cannot change a link's mode, and secureSocket checks it.
-func chmodNoFollow(string) error { return nil }
+// becomeUser gives the calling thread, locked, the file system identity
+// of uid and gid, which a bind creates its socket with.
+func becomeUser(uid, gid int) error {
+	if err := unix.Setfsgid(gid); err != nil {
+		return err
+	}
+	return unix.Setfsuid(uid)
+}
+
+// becomeRoot gives the calling thread root's file system identity again.
+func becomeRoot() error {
+	if err := unix.Setfsuid(0); err != nil {
+		return err
+	}
+	return unix.Setfsgid(0)
+}
 
 // peerUID is the user of conn's peer.
 func peerUID(conn *net.UnixConn) (int, bool) {

@@ -79,3 +79,16 @@ func TestDeviceSend(t *testing.T) {
 	_, _ = d.Write(ipv4Packet([4]byte{1, 1, 1, 1}, 100, 0))
 	require.Empty(t, frames())
 }
+
+// A fragment carries the payload up to the total length, not padding.
+func TestFragmentPadding(t *testing.T) {
+	packet := ipv4Packet([4]byte{1, 1, 1, 1}, 3000, 0)
+	padded := append(packet, make([]byte, 100)...)
+	frames, ok := fragmentIPv4Packet(header.IPv4(padded), 1500)
+	require.True(t, ok)
+	total := 0
+	for _, f := range frames {
+		total += len(header.IPv4(f[2:]).Payload())
+	}
+	require.Equal(t, 3000-header.IPv4MinimumSize, total)
+}

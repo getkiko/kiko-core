@@ -6,11 +6,13 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/sagernet/sing-box/log"
@@ -58,9 +60,11 @@ var listening struct {
 }
 
 // listen listens on path, a socket in a real folder no other user may
-// write to: replacing a socket left there that no longer answers, made
-// readable and writable by the socket alone (0600), then given to the
-// folder's owner without following a link swapped in meanwhile.
+// write to. Run as root, it binds as the folder's owner, so the socket is
+// the owner's from the start and nothing is done to the path after it is
+// bound; else it binds as the process's user. Its mode is the umask's:
+// who may be a peer is told by the peer's user (the socket's owner or
+// root). A socket left at the path is replaced when nothing answers it.
 func listen(path string, device *device, logger log.ContextLogger) (*server, error) {
 	path = filepath.Clean(path)
 	folder := filepath.Dir(path)
@@ -73,7 +77,6 @@ func listen(path string, device *device, logger log.ContextLogger) (*server, err
 	case info.Mode().Perm()&0o022 != 0:
 		return nil, E.New("listen ", path, ": ", folder, " is writable by other users")
 	}
-	uid, gid, owned := ownerOf(info)
 	listening.Lock()
 	if listening.paths[path] {
 		listening.Unlock()
@@ -89,42 +92,31 @@ func listen(path string, device *device, logger log.ContextLogger) (*server, err
 		delete(listening.paths, path)
 		listening.Unlock()
 	}
-	if info, err := os.Lstat(path); err == nil {
-		if info.Mode()&os.ModeSocket == 0 {
+	if left, err := os.Lstat(path); err == nil {
+		if left.Mode()&os.ModeSocket == 0 {
 			release()
 			return nil, E.New("listen ", path, ": not a socket")
 		}
-		if conn, err := net.DialTimeout("unix", path, time.Second); err == nil {
+		conn, err := net.DialTimeout("unix", path, time.Second)
+		switch {
+		case err == nil:
 			conn.Close()
 			release()
 			return nil, E.New("listen ", path, ": the socket is in use")
+		case errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ENOENT):
+			_ = os.Remove(path)
+		default:
+			release()
+			return nil, E.Cause(err, "listen ", path, ": the socket left there")
 		}
-		_ = os.Remove(path)
 	}
-	listener, err := bindSocket(path)
+	listener, owner, err := bindSocket(path, info)
 	if err != nil {
 		release()
 		return nil, E.Cause(err, "listen ", path)
 	}
 	listener.SetUnlinkOnClose(true)
-	s := &server{path: path, device: device, logger: logger, listener: listener, owner: os.Getuid(), conns: map[net.Conn]bool{}}
-	fail := func(err error) (*server, error) {
-		listener.Close()
-		release()
-		return nil, E.Cause(err, "listen ", path)
-	}
-	if owned && uid != os.Getuid() {
-		switch err := secureSocket(path, uid, gid); {
-		case err == nil:
-			s.owner = uid
-		case os.IsPermission(err):
-			// Not root: the socket stays the process's user's.
-		default:
-			return fail(err)
-		}
-	} else if err := secureSocket(path, -1, -1); err != nil {
-		return fail(err)
-	}
+	s := &server{path: path, device: device, logger: logger, listener: listener, owner: owner, conns: map[net.Conn]bool{}}
 	s.done.Add(1)
 	go s.accept()
 	return s, nil
@@ -132,11 +124,23 @@ func listen(path string, device *device, logger log.ContextLogger) (*server, err
 
 func (s *server) accept() {
 	defer s.done.Done()
+	backoff := 5 * time.Millisecond
 	for {
 		conn, err := s.listener.AcceptUnix()
 		if err != nil {
-			return
+			s.access.Lock()
+			closed := s.closed
+			s.access.Unlock()
+			if closed || errors.Is(err, net.ErrClosed) {
+				return
+			}
+			// Out of descriptors or the like: try again a little later.
+			s.logger.Warn("accept: ", err)
+			time.Sleep(backoff)
+			backoff = min(backoff*2, time.Second)
+			continue
 		}
+		backoff = 5 * time.Millisecond
 		s.access.Lock()
 		if s.closed {
 			s.access.Unlock()
@@ -160,8 +164,13 @@ func (s *server) serve(conn *net.UnixConn) {
 		conn.Close()
 	}()
 	// The peer's user must be known: the socket's owner or root.
-	if uid, ok := peerUID(conn); !ok || uid != 0 && uid != s.owner {
-		s.logger.Warn("refused peer of user ", uid)
+	uid, ok := peerUID(conn)
+	if !ok {
+		s.logger.Warn("refused a peer whose user is unknown")
+		return
+	}
+	if uid != 0 && uid != s.owner {
+		s.logger.Warn("refused a peer of user ", uid)
 		return
 	}
 	_ = conn.SetReadDeadline(time.Now().Add(helloTimeout))
