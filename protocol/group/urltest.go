@@ -453,7 +453,7 @@ type urlTestBatch struct {
 	access   sync.Mutex
 	result   map[string]uint16
 	stored   map[string]*adapter.URLTestHistory
-	deleted  []string
+	failed   map[string]time.Time
 	probes   map[string]finishedProbe
 }
 
@@ -480,11 +480,12 @@ func urlTestOutbounds(ctx context.Context, outboundManager adapter.OutboundManag
 		checked:  make(map[string]bool),
 		result:   make(map[string]uint16),
 		stored:   make(map[string]*adapter.URLTestHistory),
+		failed:   make(map[string]time.Time),
 		probes:   make(map[string]finishedProbe),
 	}
 	testBatch.test(outbounds, link, interval, force)
 	b.Wait()
-	history.UpdateURLTestHistory(testBatch.stored, testBatch.deleted)
+	history.UpdateURLTestHistory(testBatch.stored, testBatch.failed)
 	// After the delays, so that clients notified of a new state read both.
 	for tag, probe := range testBatch.probes {
 		observeProbeAt(history, tag, probe.err, probe.at)
@@ -549,7 +550,7 @@ func (b *urlTestBatch) test(outbounds []adapter.Outbound, link string, interval 
 					}
 					b.logger.Debug("outbound ", tag, " unavailable: ", testResult.err)
 					b.access.Lock()
-					b.deleted = append(b.deleted, tag)
+					b.failed[tag] = time.Now()
 					b.probes[tag] = probe
 					b.access.Unlock()
 				} else {

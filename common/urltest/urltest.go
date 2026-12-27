@@ -3,7 +3,6 @@ package urltest
 import (
 	"context"
 	"crypto/tls"
-	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -25,13 +24,16 @@ import (
 type HistoryStorage struct {
 	access       sync.RWMutex
 	delayHistory map[string]*adapter.URLTestHistory
-	updateHooks  []*observable.Subscriber[struct{}]
-	health       *grouphealth.Store
+	// changedAt is when the delay of a tag, or that it has none, was learnt.
+	changedAt   map[string]time.Time
+	updateHooks []*observable.Subscriber[struct{}]
+	health      *grouphealth.Store
 }
 
 func NewHistoryStorage() *HistoryStorage {
 	return &HistoryStorage{
 		delayHistory: make(map[string]*adapter.URLTestHistory),
+		changedAt:    make(map[string]time.Time),
 		health:       grouphealth.NewStore(),
 	}
 }
@@ -69,6 +71,7 @@ func (s *HistoryStorage) LoadURLTestHistory(tag string) *adapter.URLTestHistory 
 func (s *HistoryStorage) DeleteURLTestHistory(tag string) {
 	s.access.Lock()
 	delete(s.delayHistory, tag)
+	s.changedAt[tag] = time.Now()
 	s.notifyUpdated()
 	s.access.Unlock()
 }
@@ -76,17 +79,29 @@ func (s *HistoryStorage) DeleteURLTestHistory(tag string) {
 func (s *HistoryStorage) StoreURLTestHistory(tag string, history *adapter.URLTestHistory) {
 	s.access.Lock()
 	s.delayHistory[tag] = history
+	s.changedAt[tag] = time.Now()
 	s.notifyUpdated()
 	s.access.Unlock()
 }
 
-func (s *HistoryStorage) UpdateURLTestHistory(stored map[string]*adapter.URLTestHistory, deleted []string) {
+// UpdateURLTestHistory records tests reported later than they finished:
+// those that succeeded, and when the others failed. What was learnt of a
+// tag since its test stands.
+func (s *HistoryStorage) UpdateURLTestHistory(stored map[string]*adapter.URLTestHistory, failed map[string]time.Time) {
 	s.access.Lock()
 	defer s.access.Unlock()
-	for _, tag := range deleted {
-		delete(s.delayHistory, tag)
+	for tag, finished := range failed {
+		if !s.changedAt[tag].After(finished) {
+			delete(s.delayHistory, tag)
+			s.changedAt[tag] = finished
+		}
 	}
-	maps.Copy(s.delayHistory, stored)
+	for tag, history := range stored {
+		if !s.changedAt[tag].After(history.Time) {
+			s.delayHistory[tag] = history
+			s.changedAt[tag] = history.Time
+		}
+	}
 }
 
 func (s *HistoryStorage) notifyUpdated() {
