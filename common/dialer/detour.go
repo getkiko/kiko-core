@@ -122,9 +122,10 @@ func (d *DetourDialer) DialContext(ctx context.Context, network string, destinat
 		release()
 		return nil, err
 	}
-	conn = newPinnedConn(conn, release)
-	dnsmonitor.Remember(ctx, conn)
-	return conn, nil
+	pinned := newPinnedConn(conn, release)
+	// The record of a group's connection names the member it chose too.
+	dnsmonitor.Alias(ctx, conn, pinned)
+	return pinned, nil
 }
 
 func (d *DetourDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
@@ -149,9 +150,9 @@ func (d *DetourDialer) ListenPacket(ctx context.Context, destination M.Socksaddr
 		release()
 		return nil, err
 	}
-	conn = newPinnedPacketConn(conn, release)
-	dnsmonitor.Remember(ctx, conn)
-	return conn, nil
+	pinned := newPinnedPacketConn(conn, release)
+	dnsmonitor.Alias(ctx, conn, pinned)
+	return pinned, nil
 }
 
 func (d *DetourDialer) Upstream() any {

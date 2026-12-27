@@ -330,8 +330,6 @@ func (s *RemoteRuleSet) updateOnce() bool {
 	s.setLastError(err)
 	if err != nil {
 		s.logger.Error("fetch rule-set ", s.tag, ": ", err)
-	} else {
-		s.Cleanup()
 	}
 	return true
 }
@@ -356,10 +354,8 @@ func (s *RemoteRuleSet) Update(ctx context.Context) error {
 	s.setLastError(err)
 	if err != nil {
 		s.logger.Error("fetch rule-set ", s.tag, ": ", err)
-		return err
 	}
-	s.Cleanup()
-	return nil
+	return err
 }
 
 // HasSavedContent reports whether overrides can apply without a download.

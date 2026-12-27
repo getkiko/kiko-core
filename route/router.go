@@ -252,9 +252,9 @@ func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		}
 		return nil
 	case adapter.StartStateStarted:
-		for _, ruleSet := range r.ruleSets {
-			ruleSet.Cleanup()
-		}
+		// Rule sets without a rule that uses them keep their content, which
+		// upstream drops here and after updates (RuleSet.Cleanup): a live
+		// apply may add such a rule.
 		runtime.GC()
 	}
 	return nil
