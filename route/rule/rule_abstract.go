@@ -83,10 +83,7 @@ func (r *abstractDefaultRule) matchInner(metadata *adapter.InboundContext) bool 
 		matched = groups.done()
 	}
 	if matched && r.scriptItem != nil && !r.scriptItem.Match(metadata) {
-		matched = false
-	}
-	if matched {
-		metadata.DeferredIPCIDRMatchGroups &^= uint8(groups.satisfied)
+		return false
 	}
 	return matched
 }

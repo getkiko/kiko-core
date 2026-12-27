@@ -84,7 +84,7 @@ func TestReloadSignalDuringStartupPreservesStartingInstance(t *testing.T) {
 		return &slowStartupService{Adapter: boxService.NewAdapter("test-slow-start", "slow"), probe: func() error { return probe(false) }}, nil
 	})
 	listen := badoption.Addr(netip.MustParseAddr("127.0.0.1"))
-	instance, cancel, err := create(option.Options{
+	instance, cancel, err := create(service.ExtendContext(globalCtx), option.Options{
 		Services: []option.Service{
 			{Type: "api", Tag: "api", Options: &option.APIServiceOptions{ConfigRevision: "test-revision", ListenOptions: option.ListenOptions{ListenPort: uint16(port), Listen: &listen}}},
 			{Type: "test-slow-start", Tag: "slow", Options: &struct{}{}},

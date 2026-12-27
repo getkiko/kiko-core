@@ -230,6 +230,12 @@ func (s *TransportStaging) Commit() []adapter.DNSTransport {
 	}
 	m.transports = transports
 	m.transportByTag = transportByTag
+	// Start has run every stage for the staged servers, so a start stage of the
+	// manager that is still to come leaves them out, together with the retired
+	// ones.
+	m.sortedTransports = common.Filter(m.sortedTransports, func(it adapter.DNSTransport) bool {
+		return !common.Contains(retired, it)
+	})
 	m.defaultTag = s.defaultTag
 	if defaultTransport != nil {
 		m.defaultTransport = defaultTransport

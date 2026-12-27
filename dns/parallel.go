@@ -251,15 +251,13 @@ func validateParallelDNSRules(rules []option.DNSRule, transportManager adapter.D
 		case C.RuleTypeLogical:
 			servers = rule.LogicalOptions.RouteOptions.Servers
 		}
-		if len(common.Uniq(servers)) < 2 {
-			continue
-		}
+		parallel := len(common.Uniq(servers)) > 1
 		for _, server := range servers {
 			transport, loaded := transportManager.Transport(server)
 			if !loaded {
 				return E.New("dns rule[", i, "]: server not found: ", server)
 			}
-			if transport.Type() == C.DNSTypeFakeIP {
+			if parallel && transport.Type() == C.DNSTypeFakeIP {
 				return E.New("dns rule[", i, "]: fakeip server cannot be queried with other servers: ", server)
 			}
 		}

@@ -45,7 +45,7 @@ func (s *Selector) ReportDial(member adapter.Outbound, metadata *adapter.Inbound
 func (s *URLTest) GroupStatus() adapter.GroupStatus {
 	var selected adapter.Outbound
 	if s.group != nil {
-		selected = s.group.selectedOutboundTCP
+		selected = s.group.selectedOutboundTCP.Load()
 	}
 	return legacyStatus(C.GroupModeFastest, s.outbound, s.group.historyStorage(), s.tags, selected)
 }

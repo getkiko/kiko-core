@@ -47,7 +47,9 @@ func TestDNSMonitorActualSelectionAndFrozenConnection(t *testing.T) {
 		t.Fatal("new selection lost")
 	}
 	// URLTest can concurrently select different nodes for TCP and UDP.
-	auto := &URLTest{logger: log.NewNOPFactory().Logger(), group: &URLTestGroup{selectedOutboundTCP: a, selectedOutboundUDP: b, interruptGroup: interrupt.NewGroup(), history: urltest.NewHistoryStorage()}}
+	auto := &URLTest{logger: log.NewNOPFactory().Logger(), group: &URLTestGroup{interruptGroup: interrupt.NewGroup(), history: urltest.NewHistoryStorage()}}
+	auto.group.selectedOutboundTCP.Store(a)
+	auto.group.selectedOutboundUDP.Store(b)
 	tcp, err := auto.DialContext(ctx, "tcp", M.ParseSocksaddr("192.0.2.1:853"))
 	if err != nil {
 		t.Fatal(err)

@@ -704,9 +704,9 @@ func (g *Group) InterfaceUpdated(ctx context.Context) {
 	}()
 }
 
-func (g *Group) References() []string {
+func (g *Group) References() ([]string, []string) {
 	if !g.strategy.hasCurrent() {
-		return g.tags
+		return g.tags, nil
 	}
 	var references []string
 	for i := range g.current {
@@ -714,7 +714,7 @@ func (g *Group) References() []string {
 			references = append(references, current.Tag())
 		}
 	}
-	return references
+	return references, nil
 }
 
 func (g *Group) AttachConnection(closer io.Closer) func() {

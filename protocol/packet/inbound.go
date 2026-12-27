@@ -128,7 +128,7 @@ func (t *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 }
 
 func (t *Inbound) JudgeFlow(network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) tun.FlowVerdict {
-	return adapter.JudgeFlow(t.router, t.tag, C.TypePacket, network, source, destination, firstPacket)
+	return adapter.JudgeFlow(t.router, adapter.InboundContext{Inbound: t.tag, InboundType: C.TypePacket}, network, source, destination, firstPacket)
 }
 
 func (t *Inbound) NewDNSPacket(payload []byte, source M.Socksaddr, destination M.Socksaddr, writer N.PacketWriter) {

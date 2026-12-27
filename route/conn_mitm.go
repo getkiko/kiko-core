@@ -27,8 +27,10 @@ func (m *ConnectionManager) mitmRedial(this N.Dialer, metadata *adapter.InboundC
 			remoteConn net.Conn
 			err        error
 		)
-		if len(metadata.DestinationAddresses) > 0 || metadata.Destination.IsIP() {
-			remoteConn, err = dialer.DialSerialNetwork(ctx, this, N.NetworkTCP, metadata.Destination, metadata.DestinationAddresses, metadata.NetworkStrategy, metadata.NetworkType, metadata.FallbackNetworkType, metadata.FallbackDelay)
+		if parallelDialer, isParallel := this.(dialer.ParallelNetworkDialer); isParallel {
+			remoteConn, err = parallelDialer.DialParallelNetwork(ctx, N.NetworkTCP, metadata.Destination, metadata.DestinationAddresses, metadata.NetworkStrategy, metadata.FallbackDelay)
+		} else if len(metadata.DestinationAddresses) > 0 {
+			remoteConn, err = N.DialSerial(ctx, this, N.NetworkTCP, metadata.Destination, metadata.DestinationAddresses)
 		} else {
 			remoteConn, err = this.DialContext(ctx, N.NetworkTCP, metadata.Destination)
 		}
@@ -38,7 +40,7 @@ func (m *ConnectionManager) mitmRedial(this N.Dialer, metadata *adapter.InboundC
 				dialerString = " using outbound/" + outbound.Type() + "[" + outbound.Tag() + "]"
 			}
 			err = E.Cause(err, "reopen connection to ", metadata.Destination, dialerString)
-			m.deleteURLTestHistory(metadata.OutboundChain)
+			m.deleteURLTestHistory(metadata.OutboundChain, err)
 			reportGroupDial(metadata, N.NetworkTCP, dialStart, err)
 			m.logger.ErrorContext(ctx, err)
 			return nil, err
@@ -76,7 +78,7 @@ func (m *ConnectionManager) mitmRedialTo(this N.Dialer, metadata *adapter.Inboun
 				dialerString = " using outbound/" + outbound.Type() + "[" + outbound.Tag() + "]"
 			}
 			err = E.Cause(err, "open connection to ", destination, dialerString)
-			m.deleteURLTestHistory(metadata.OutboundChain)
+			m.deleteURLTestHistory(metadata.OutboundChain, err)
 			reportGroupDial(metadata, N.NetworkTCP, dialStart, err)
 			m.logger.ErrorContext(ctx, err)
 			return nil, err

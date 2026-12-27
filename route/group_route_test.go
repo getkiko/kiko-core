@@ -28,6 +28,7 @@ type groupRouteGroup struct {
 	dials    []adapter.GroupDialReport
 	members  []adapter.Outbound
 	closes   []adapter.GroupCloseReport
+	checks   int
 }
 
 func (g *groupRouteGroup) Tag() string                                        { return g.tag }
@@ -35,7 +36,7 @@ func (g *groupRouteGroup) All() []string                                      { 
 func (g *groupRouteGroup) Selected(string) adapter.Outbound                   { return g.selected }
 func (g *groupRouteGroup) AttachConnection(io.Closer) func()                  { return func() {} }
 func (g *groupRouteGroup) URLTest(context.Context) (map[string]uint16, error) { return nil, nil }
-func (g *groupRouteGroup) PerformUpdateCheck()                                {}
+func (g *groupRouteGroup) PerformUpdateCheck()                                { g.checks++ }
 func (g *groupRouteGroup) ReportDial(member adapter.Outbound, _ *adapter.InboundContext, report adapter.GroupDialReport) {
 	g.members = append(g.members, member)
 	g.dials = append(g.dials, report)
@@ -81,13 +82,40 @@ func TestFailedDialStillDeletesURLTestHistory(t *testing.T) {
 	group := &groupRouteGroup{tag: "auto", selected: node}
 	metadata := &adapter.InboundContext{OutboundChain: []adapter.Outbound{group, node}}
 	manager := &ConnectionManager{urlTestHistory: history}
-	manager.deleteURLTestHistory(metadata.OutboundChain)
+	manager.deleteURLTestHistory(metadata.OutboundChain, errors.New("refused"))
 	reportGroupDial(metadata, N.NetworkTCP, time.Now(), errors.New("refused"))
 	if history.LoadURLTestHistory("node") != nil {
 		t.Fatal("history of the failed member kept")
 	}
 	if len(group.dials) != 1 {
 		t.Fatal("group not told of the failed dial")
+	}
+}
+
+// A failed dial makes URLTest choose again at once; a policy group does so
+// once told of the failure, and a dial given up by the client says nothing.
+func TestFailedDialReselectsURLTestOnly(t *testing.T) {
+	history := urltest.NewHistoryStorage()
+	manager := &ConnectionManager{urlTestHistory: history}
+	store := func() {
+		history.StoreURLTestHistory("node", &adapter.URLTestHistory{Time: time.Now(), Delay: 100})
+	}
+	node := &groupRouteNode{tag: "node"}
+	policy := learningRouteGroup{&groupRouteGroup{tag: "policy", selected: node}}
+	auto := &groupRouteGroup{tag: "auto", selected: policy}
+	chain := []adapter.Outbound{auto, policy, node}
+
+	store()
+	manager.deleteURLTestHistory(chain, context.Canceled)
+	if history.LoadURLTestHistory("node") == nil || auto.checks != 0 {
+		t.Fatal("canceled dial counted as a failure")
+	}
+	manager.deleteURLTestHistory(chain, errors.New("refused"))
+	if history.LoadURLTestHistory("node") != nil {
+		t.Fatal("history of the failed member kept")
+	}
+	if auto.checks != 1 || policy.checks != 0 {
+		t.Fatalf("reselected: urltest %d, policy group %d", auto.checks, policy.checks)
 	}
 }
 

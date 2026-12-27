@@ -15,6 +15,7 @@ import (
 
 	"github.com/sagernet/sing-box"
 	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/experimental/deprecated"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -46,7 +47,7 @@ type OptionsEntry struct {
 	options option.Options
 }
 
-func readConfigAt(path string) (*OptionsEntry, error) {
+func readConfigAt(ctx context.Context, path string) (*OptionsEntry, error) {
 	var (
 		configContent []byte
 		err           error
@@ -59,7 +60,7 @@ func readConfigAt(path string) (*OptionsEntry, error) {
 	if err != nil {
 		return nil, E.Cause(err, "read config at ", path)
 	}
-	options, err := json.UnmarshalExtendedContext[option.Options](globalCtx, configContent)
+	options, err := json.UnmarshalExtendedContext[option.Options](ctx, configContent)
 	if err != nil {
 		return nil, E.Cause(err, "decode config at ", path)
 	}
@@ -70,10 +71,10 @@ func readConfigAt(path string) (*OptionsEntry, error) {
 	}, nil
 }
 
-func readConfig() ([]*OptionsEntry, error) {
+func readConfig(ctx context.Context) ([]*OptionsEntry, error) {
 	var optionsList []*OptionsEntry
 	for _, path := range configPaths {
-		optionsEntry, err := readConfigAt(path)
+		optionsEntry, err := readConfigAt(ctx, path)
 		if err != nil {
 			return nil, err
 		}
@@ -88,7 +89,7 @@ func readConfig() ([]*OptionsEntry, error) {
 			if !strings.HasSuffix(entry.Name(), ".json") || entry.IsDir() {
 				continue
 			}
-			optionsEntry, err := readConfigAt(filepath.Join(directory, entry.Name()))
+			optionsEntry, err := readConfigAt(ctx, filepath.Join(directory, entry.Name()))
 			if err != nil {
 				return nil, err
 			}
@@ -101,15 +102,15 @@ func readConfig() ([]*OptionsEntry, error) {
 	return optionsList, nil
 }
 
-func readConfigAndMerge() (option.Options, error) {
-	optionsList, err := readConfig()
+func readConfigAndMerge(ctx context.Context) (option.Options, error) {
+	optionsList, err := readConfig(ctx)
 	if err != nil {
 		return option.Options{}, err
 	}
-	return mergeOptionsList(optionsList)
+	return mergeOptionsList(ctx, optionsList)
 }
 
-func mergeOptionsList(optionsList []*OptionsEntry) (option.Options, error) {
+func mergeOptionsList(ctx context.Context, optionsList []*OptionsEntry) (option.Options, error) {
 	if len(optionsList) == 1 {
 		return optionsList[0].options, nil
 	}
@@ -118,24 +119,26 @@ func mergeOptionsList(optionsList []*OptionsEntry) (option.Options, error) {
 		err           error
 	)
 	for _, options := range optionsList {
-		mergedMessage, err = badjson.MergeJSON(globalCtx, options.options.RawMessage, mergedMessage, false)
+		mergedMessage, err = badjson.MergeJSON(ctx, options.options.RawMessage, mergedMessage, false)
 		if err != nil {
 			return option.Options{}, E.Cause(err, "merge config at ", options.path)
 		}
 	}
 	var mergedOptions option.Options
-	err = mergedOptions.UnmarshalJSONContext(globalCtx, mergedMessage)
+	err = mergedOptions.UnmarshalJSONContext(ctx, mergedMessage)
 	if err != nil {
 		return option.Options{}, E.Cause(err, "unmarshal merged config")
 	}
 	return mergedOptions, nil
 }
 
-func create(options option.Options) (*box.Box, context.CancelFunc, error) {
-	return createWithReloadError(options, "")
+func create(ctx context.Context, options option.Options) (*box.Box, context.CancelFunc, error) {
+	return createWithReloadError(ctx, options, "")
 }
 
-func createWithReloadError(options option.Options, reloadError string) (*box.Box, context.CancelFunc, error) {
+// createWithReloadError creates and starts an instance in ctx, which must have
+// a service registry of its own.
+func createWithReloadError(ctx context.Context, options option.Options, reloadError string) (*box.Box, context.CancelFunc, error) {
 	if disableColor {
 		if options.Log == nil {
 			options.Log = &option.LogOptions{}
@@ -152,7 +155,7 @@ func createWithReloadError(options option.Options, reloadError string) (*box.Box
 		}
 	}
 	state := lifecycle.New(revision, reloadError)
-	ctx, cancel := context.WithCancel(service.ContextWith(service.ExtendContext(globalCtx), state))
+	ctx, cancel := context.WithCancel(service.ContextWith(ctx, state))
 	instance, err := box.New(box.Options{
 		Context:                    ctx,
 		Options:                    options,
@@ -190,11 +193,11 @@ func createWithReloadError(options option.Options, reloadError string) (*box.Box
 }
 
 func run() error {
-	optionsList, err := readConfig()
+	optionsList, err := readConfig(globalCtx)
 	if err != nil {
 		return err
 	}
-	options, err := mergeOptionsList(optionsList)
+	options, err := mergeOptionsList(globalCtx, optionsList)
 	if err != nil {
 		return err
 	}
@@ -232,7 +235,7 @@ func run() error {
 		case <-reloadSignals:
 		}
 		began := time.Now()
-		next, readErr := readConfigAndMerge()
+		next, readErr := readConfigAndMerge(globalCtx)
 		if readErr != nil {
 			log.Error(E.Cause(readErr, "reload: read configuration"))
 			continue
@@ -243,7 +246,7 @@ func run() error {
 			continue
 		}
 		// Check a separate decoded copy, then apply exactly the checked snapshot.
-		checked, decodeErr := decodeSnapshot(candidate)
+		checked, decodeErr := decodeSnapshot(globalCtx, candidate)
 		if decodeErr != nil {
 			log.Error(decodeErr)
 			continue
@@ -289,16 +292,19 @@ func run() error {
 	}
 }
 
-func decodeSnapshot(snapshot []byte) (option.Options, error) {
-	return json.UnmarshalExtendedContext[option.Options](globalCtx, snapshot)
+func decodeSnapshot(ctx context.Context, snapshot []byte) (option.Options, error) {
+	return json.UnmarshalExtendedContext[option.Options](ctx, snapshot)
 }
 
 func createSnapshot(snapshot []byte, reloadError string) (*box.Box, context.CancelFunc, error) {
-	options, err := decodeSnapshot(snapshot)
+	// Decode in the context the instance runs in, so that the collector has the
+	// deprecated options found while decoding too.
+	ctx := deprecated.ContextWithCollector(service.ExtendContext(globalCtx))
+	options, err := decodeSnapshot(ctx, snapshot)
 	if err != nil {
 		return nil, nil, err
 	}
-	return createWithReloadError(options, reloadError)
+	return createWithReloadError(ctx, options, reloadError)
 }
 
 func closeInstance(instance *box.Box, cancel context.CancelFunc) error {

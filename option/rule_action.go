@@ -2,7 +2,9 @@ package option
 
 import (
 	"context"
+	"math"
 	"reflect"
+	"time"
 
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/schema"
@@ -171,8 +173,8 @@ type RawRouteOptionsActionOptions struct {
 	OverrideAddress string `json:"override_address,omitempty"`
 	OverridePort    uint16 `json:"override_port,omitempty"`
 
-	NetworkStrategy *NetworkStrategy `json:"network_strategy,omitempty"`
-	FallbackDelay   uint32           `json:"fallback_delay,omitempty"`
+	NetworkStrategy *NetworkStrategy    `json:"network_strategy,omitempty"`
+	FallbackDelay   FallbackDelayCompat `json:"fallback_delay,omitempty"`
 
 	UDPDisableDomainUnmapping bool               `json:"udp_disable_domain_unmapping,omitempty"`
 	UDPConnect                bool               `json:"udp_connect,omitempty"`
@@ -186,10 +188,35 @@ type RawRouteOptionsActionOptions struct {
 	MITM                     string             `json:"mitm,omitempty" enum:"skip,force"`
 }
 
+type FallbackDelayCompat badoption.Duration
+
+func (c FallbackDelayCompat) MarshalJSON() ([]byte, error) {
+	return json.Marshal(time.Duration(c).String())
+}
+
+func (c *FallbackDelayCompat) UnmarshalJSON(data []byte) error {
+	var valueNumber uint64
+	err := json.Unmarshal(data, &valueNumber)
+	if err == nil {
+		if valueNumber > math.MaxInt64 {
+			return E.New("fallback_delay overflow")
+		}
+		*c = FallbackDelayCompat(valueNumber)
+		return nil
+	}
+	return json.Unmarshal(data, (*badoption.Duration)(c))
+}
+
+func (c FallbackDelayCompat) DescribeSchema(builder schema.Builder) (*schema.Node, error) {
+	return builder.Define("Duration", func() (*schema.Node, error) {
+		return schema.DurationNode(), nil
+	})
+}
+
 type RouteOptionsActionOptions RawRouteOptionsActionOptions
 
 func (r *RouteOptionsActionOptions) UnmarshalJSON(data []byte) error {
-	err := json.Unmarshal(data, (*RawRouteOptionsActionOptions)(r))
+	err := json.UnmarshalDisallowUnknownFields(data, (*RawRouteOptionsActionOptions)(r))
 	if err != nil {
 		return err
 	}
@@ -253,7 +280,7 @@ type AbstractDNSRouteActionOptions struct {
 type DNSRouteOptionsActionOptions AbstractDNSRouteActionOptions
 
 func (r *DNSRouteOptionsActionOptions) UnmarshalJSON(data []byte) error {
-	err := json.Unmarshal(data, (*AbstractDNSRouteActionOptions)(r))
+	err := json.UnmarshalDisallowUnknownFields(data, (*AbstractDNSRouteActionOptions)(r))
 	if err != nil {
 		return err
 	}
@@ -279,7 +306,7 @@ func (r RejectActionOptions) MarshalJSON() ([]byte, error) {
 }
 
 func (r *RejectActionOptions) UnmarshalJSON(bytes []byte) error {
-	err := json.Unmarshal(bytes, (*_RejectActionOptions)(r))
+	err := json.UnmarshalDisallowUnknownFields(bytes, (*_RejectActionOptions)(r))
 	if err != nil {
 		return err
 	}

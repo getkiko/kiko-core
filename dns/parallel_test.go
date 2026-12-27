@@ -207,6 +207,8 @@ func TestParallelDNSRejectsFakeIP(t *testing.T) {
 	require.ErrorContains(t, validateParallelDNSRules([]option.DNSRule{parallelRouteRule("real", "fakeip")}, manager), "fakeip")
 	require.ErrorContains(t, validateParallelDNSRules([]option.DNSRule{parallelRouteRule("real", "missing")}, manager), "not found")
 	require.NoError(t, validateParallelDNSRules([]option.DNSRule{parallelRouteRule("real", "real")}, manager))
+	require.ErrorContains(t, validateParallelDNSRules([]option.DNSRule{parallelRouteRule("missing")}, manager), "not found")
+	require.NoError(t, validateParallelDNSRules([]option.DNSRule{parallelRouteRule("fakeip")}, manager))
 	require.NoError(t, validateParallelDNSRules([]option.DNSRule{parallelRouteRule("real")}, manager))
 }
 

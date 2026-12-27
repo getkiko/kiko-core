@@ -144,6 +144,26 @@ func TestDirectRefuseLocal(t *testing.T) {
 	require.Equal(t, fmt.Sprintf("%T", plainReadWaiter), fmt.Sprintf("%T", readWaiter))
 	_, err = outbound.ListenPacket(context.Background(), M.ParseSocksaddr("127.0.0.1:53"))
 	require.ErrorContains(t, err, refusedLocal)
+	// The router dials the outbound with the addresses it resolved, if any.
+	networkDialer, isNetworkDialer := direct.(dialer.ParallelNetworkDialer)
+	require.True(t, isNetworkDialer)
+	loopback := []netip.Addr{netip.MustParseAddr("127.0.0.1")}
+	for _, addresses := range [][]netip.Addr{nil, loopback} {
+		for _, destination := range []string{"loop.test", "127.0.0.1"} {
+			address := M.ParseSocksaddrHostPort(destination, uint16(port))
+			_, err = networkDialer.DialParallelNetwork(context.Background(), N.NetworkTCP, address, addresses, nil, 0)
+			require.ErrorContains(t, err, refusedLocal, destination)
+			_, _, err = networkDialer.ListenSerialNetworkPacket(context.Background(), address, addresses, nil)
+			require.ErrorContains(t, err, refusedLocal, destination)
+		}
+	}
+	// Batch writes of such a connection check each packet too.
+	batchPacketConn, _, err := networkDialer.ListenSerialNetworkPacket(context.Background(), M.ParseSocksaddr("192.0.2.1:53"), nil, nil)
+	require.NoError(t, err)
+	defer batchPacketConn.Close()
+	batchWriter := bufio.NewPacketBatchWriter(bufio.NewPacketConn(batchPacketConn))
+	err = batchWriter.WritePacketBatch([]*buf.Buffer{buf.As([]byte("ping"))}, []M.Socksaddr{M.ParseSocksaddr("127.0.0.1:53")})
+	require.ErrorContains(t, err, refusedLocal)
 
 	// Other hosts stay allowed: of the local network, link-local, public.
 	for _, destination := range []string{"192.0.2.1", "169.254.77.77", "10.255.255.254", "100.127.255.254"} {

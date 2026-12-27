@@ -798,6 +798,9 @@ func (s *Box) applyLive(oldOptions, newOptions option.Options) error {
 	if err != nil {
 		return err
 	}
+	if route.NeedFindProcess(newRoute, newDNS) {
+		s.router.RequireFindProcess()
+	}
 	oldDNSRules, err := s.dnsRouter.SwapRules(dnsRules)
 	if err != nil {
 		rollbackRuleSets()

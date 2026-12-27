@@ -16,6 +16,7 @@ import (
 	"github.com/sagernet/sing-box/daemon"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common/json"
+	"github.com/sagernet/sing/service"
 )
 
 // An outbound proxy sends a browser's requests, plain and CONNECT, through
@@ -41,7 +42,7 @@ func TestOutboundProxyForcesOutbound(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	instance, cancel, err := create(options)
+	instance, cancel, err := create(service.ExtendContext(globalCtx), options)
 	if err != nil {
 		t.Fatal(err)
 	}

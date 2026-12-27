@@ -128,7 +128,7 @@ func TestMonitorBackgroundRefreshAndCancellation(t *testing.T) {
 	request.SetQuestion("refresh.example.", dns.TypeA)
 	ctx, parent := dnsmonitor.Begin(ctx, request, "query")
 	key := client.newCacheKey(transport, request.Question[0], request, adapter.DNSQueryOptions{})
-	client.backgroundRefreshDNS(ctx, transport, key, request, adapter.DNSQueryOptions{}, nil)
+	client.backgroundRefreshDNS(ctx, transport, key, request, adapter.DNSQueryOptions{})
 	deadline := time.Now().Add(time.Second)
 	for transport.queryCount.Load() == 0 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)

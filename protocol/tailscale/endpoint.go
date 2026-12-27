@@ -37,6 +37,7 @@ import (
 	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/bufio"
+	"github.com/sagernet/sing/common/canceler"
 	"github.com/sagernet/sing/common/control"
 	E "github.com/sagernet/sing/common/exceptions"
 	F "github.com/sagernet/sing/common/format"
@@ -271,11 +272,11 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 	}, nil
 }
 
-func (t *Endpoint) References() []string {
+func (t *Endpoint) References() ([]string, []string) {
 	if t.detour == "" {
-		return nil
+		return nil, nil
 	}
-	return []string{t.detour}
+	return []string{t.detour}, nil
 }
 
 func (t *Endpoint) Start(stage adapter.StartStage, scope *adapter.Scope) error {
@@ -318,8 +319,11 @@ func (t *Endpoint) start(scope *adapter.Scope) error {
 		if err != nil {
 			return err
 		}
+	}
+	if interfaceMonitor := t.network.InterfaceMonitor(); interfaceMonitor != nil {
+		interfaceFinder := t.network.InterfaceFinder()
 		netmon.RegisterInterfaceGetter(func() ([]netmon.Interface, error) {
-			return common.Map(t.network.InterfaceFinder().Interfaces(), func(it control.Interface) netmon.Interface {
+			return common.Map(interfaceFinder.Interfaces(), func(it control.Interface) netmon.Interface {
 				return netmon.Interface{
 					Interface: &net.Interface{
 						Index:        it.Index,
@@ -342,7 +346,7 @@ func (t *Endpoint) start(scope *adapter.Scope) error {
 			return nil
 		})
 		netmon.SetDefaultRouteFunc(func() (netmon.DefaultRouteDetails, error) {
-			defaultInterface := t.network.InterfaceMonitor().DefaultInterface()
+			defaultInterface := interfaceMonitor.DefaultInterface()
 			if defaultInterface == nil {
 				return netmon.DefaultRouteDetails{}, nil
 			}
@@ -518,6 +522,25 @@ func (t *Endpoint) postStart(scope *adapter.Scope) error {
 	}
 	scope.Add(t.server.Close)
 	t.applyNetstackTCPCongestionControl()
+	if t.network.InterfaceMonitor() != nil {
+		netMon := t.server.Sys().NetMon.Get()
+		interfaceFinder := t.network.InterfaceFinder()
+		var interfacesAccess sync.Mutex
+		lastInterfaces := interfaceFinder.Interfaces()
+		interfaceUpdateElement := interfaceFinder.RegisterInterfaceUpdateCallback(func(interfaces []control.Interface) {
+			interfacesAccess.Lock()
+			changed := !slices.EqualFunc(lastInterfaces, interfaces, control.Interface.Equals)
+			lastInterfaces = interfaces
+			interfacesAccess.Unlock()
+			if changed {
+				netMon.Poll()
+			}
+		})
+		scope.Add(func() error {
+			interfaceFinder.UnregisterInterfaceUpdateCallback(interfaceUpdateElement)
+			return nil
+		})
+	}
 	fallbackTCPCloser := t.server.RegisterFallbackTCPHandler(func(src, dst netip.AddrPort) (handler func(net.Conn), intercept bool) {
 		return func(conn net.Conn) {
 			ctx := log.ContextWithNewID(t.ctx)
@@ -1088,6 +1111,7 @@ func (t *Endpoint) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn,
 	metadata.Destination = destination
 	t.logger.InfoContext(ctx, "inbound packet connection from ", source)
 	t.logger.InfoContext(ctx, "inbound packet connection to ", metadata.Destination)
+	ctx, conn = canceler.NewPacketConn(ctx, conn, t.udpTimeout)
 	t.router.RoutePacketConnectionEx(ctx, conn, metadata, onClose)
 }
 
@@ -1219,7 +1243,7 @@ func (t *peerDNSQueryHandler) HandlePeerDNSQuery(ctx context.Context, query []by
 		}
 		return nil, err
 	}
-	compressedResponse := *response
+	compressedResponse := response.Copy()
 	compressedResponse.Compress = true
 	return compressedResponse.Pack()
 }

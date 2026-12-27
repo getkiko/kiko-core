@@ -268,6 +268,12 @@ func (s *Staging) Commit() []adapter.Outbound {
 	}
 	m.outbounds = outbounds
 	m.outboundByTag = outboundByTag
+	// Staging.Start has run every stage for the staged outbounds, so a start
+	// stage of the manager that is still to come leaves them out, together with
+	// the retired ones.
+	m.sortedOutbounds = common.Filter(m.sortedOutbounds, func(it adapter.Outbound) bool {
+		return !common.Contains(retired, it)
+	})
 	m.defaultTag = s.defaultTag
 	if defaultOutbound != nil {
 		m.defaultOutbound = defaultOutbound

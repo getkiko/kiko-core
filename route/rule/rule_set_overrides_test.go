@@ -197,7 +197,7 @@ func TestApplyRuleSetOverridesKeepsMergePath(t *testing.T) {
 	require.True(t, matches(original, "a.test", "10.1.1.1"))
 	require.False(t, matches(overridden, "a.test", "10.1.1.1"))
 	require.True(t, matches(overridden, "x.b.test", "10.1.1.1"))
-	require.Len(t, load(two, removeA).rules, 2)
+	require.Len(t, load(two, removeA).content.Load().rules, 2)
 
 	// Two rules, process_name emptied: the same.
 	withProcess := []option.HeadlessRule{
@@ -216,7 +216,7 @@ func TestApplyRuleSetOverridesKeepsMergePath(t *testing.T) {
 	require.True(t, matches(overridden, "other.test", "10.1.1.1"))
 	require.True(t, matches(original, "a.test", "1.1.1.1"))
 	require.False(t, matches(overridden, "a.test", "1.1.1.1"))
-	require.NotNil(t, load(one, removeA).mergeableRule())
+	require.NotNil(t, load(one, removeA).content.Load().mergeableRule())
 
 	// A single rule losing some values keeps the rest on the merge path.
 	oneMore := []option.HeadlessRule{defaultRule(func(r *option.DefaultHeadlessRule) {
@@ -429,8 +429,8 @@ func TestApplyRuleSetOverridesBinaryDomainMatcher(t *testing.T) {
 	}
 	path := filepath.Join(t.TempDir(), "bin.srs")
 	require.NoError(t, os.WriteFile(path, content, 0o644))
-	ruleSet.filePath = path
-	require.NoError(t, ruleSet.reloadFile(path))
+	ruleSet.path = path
+	require.NoError(t, ruleSet.reloadFile())
 	require.False(t, ruleSet.Match(&adapter.InboundContext{Domain: "a.test"}))
 	require.True(t, ruleSet.Match(&adapter.InboundContext{Domain: "b.test"}))
 	require.True(t, ruleSet.Match(&adapter.InboundContext{Domain: "x.c.test"}))
@@ -814,7 +814,7 @@ func TestRuleSetUpdaterRetriesBusyRuleSet(t *testing.T) {
 	ruleSet := newRemoteRuleSetWithServer(t, server, nil, nil)
 	ruleSet.updateInterval = 24 * time.Hour
 	require.NoError(t, ruleSet.lock(context.Background()))
-	updater := NewRuleSetUpdater(context.Background(), []adapter.RuleSet{ruleSet})
+	updater := NewRuleSetUpdater(context.Background(), logger.NOP(), []adapter.RuleSet{ruleSet})
 	updater.Start()
 	defer updater.Close()
 	time.Sleep(20 * time.Millisecond)

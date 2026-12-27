@@ -1,7 +1,6 @@
 package daemon
 
 import (
-	std_bufio "bufio"
 	"context"
 	"net"
 	"strconv"
@@ -112,7 +111,7 @@ func serveOutboundProxy(ctx context.Context, router adapter.Router, inbound, out
 		N.CloseOnHandshakeFailure(conn, onClose, E.New("UDP is not supported"))
 	}
 	onClose := func(error) {}
-	err := http.HandleConnectionEx(ctx, conn, std_bufio.NewReader(conn), nil, adapter.NewUpstreamHandler(metadata, route, refuse), source, onClose)
+	err := http.HandleConnectionEx(ctx, conn, http.NewReader(conn), nil, adapter.NewUpstreamHandler(metadata, route, refuse), source, onClose)
 	if err != nil {
 		N.CloseOnHandshakeFailure(conn, onClose, err)
 	}
