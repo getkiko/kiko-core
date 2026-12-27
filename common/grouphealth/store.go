@@ -99,6 +99,13 @@ func (s *Store) SetClock(now func() time.Time) {
 	s.access.Unlock()
 }
 
+// Now is the time by the store's clock.
+func (s *Store) Now() time.Time {
+	s.access.Lock()
+	defer s.access.Unlock()
+	return s.now()
+}
+
 type member struct {
 	state     adapter.GroupMemberState
 	failures  int
@@ -125,16 +132,32 @@ func (s *Store) member(tag string) *member {
 // ObserveProbe records a probe of tag; it reports whether the state
 // changed, which it tells the store's listeners.
 func (s *Store) ObserveProbe(tag string, err error) bool {
+	return s.ObserveProbeAt(tag, err, s.Now())
+}
+
+// ObserveProbeAt is ObserveProbe for a probe reported later than it
+// finished, at finished by the store's clock. What was learnt of the
+// member since stands: a newer probe, and the connections that failed.
+func (s *Store) ObserveProbeAt(tag string, err error, finished time.Time) bool {
 	s.access.Lock()
-	now := s.now()
 	m := s.member(tag)
+	if m.probedAt.After(finished) {
+		s.access.Unlock()
+		return false
+	}
 	old := m.state
-	m.probedAt = now
+	m.probedAt = finished
 	if err == nil {
-		m.state, m.failures, m.failedTo, m.downSince = adapter.GroupMemberUp, 0, nil, time.Time{}
+		failedSince := m.failedAt.After(finished)
+		if !failedSince {
+			m.failures, m.failedTo = 0, nil
+		}
+		if !failedSince || m.state != adapter.GroupMemberSuspect {
+			m.state, m.downSince = adapter.GroupMemberUp, time.Time{}
+		}
 	} else {
 		if m.state != adapter.GroupMemberDown {
-			m.downSince = now
+			m.downSince = finished
 		}
 		m.state = adapter.GroupMemberDown
 	}

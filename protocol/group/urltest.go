@@ -12,6 +12,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/dnsmonitor"
+	"github.com/sagernet/sing-box/common/grouphealth"
 	"github.com/sagernet/sing-box/common/interrupt"
 	"github.com/sagernet/sing-box/common/urltest"
 	C "github.com/sagernet/sing-box/constant"
@@ -453,8 +454,13 @@ type urlTestBatch struct {
 	result   map[string]uint16
 	stored   map[string]*adapter.URLTestHistory
 	deleted  []string
-	// failed holds the errors of the deleted tags.
-	failed map[string]error
+	probes   map[string]finishedProbe
+}
+
+// finishedProbe is a probe of the batch, by the clock of the health store.
+type finishedProbe struct {
+	err error
+	at  time.Time
 }
 
 func URLTestOutbounds(ctx context.Context, outboundManager adapter.OutboundManager, history *urltest.HistoryStorage, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, force bool) map[string]uint16 {
@@ -474,17 +480,14 @@ func urlTestOutbounds(ctx context.Context, outboundManager adapter.OutboundManag
 		checked:  make(map[string]bool),
 		result:   make(map[string]uint16),
 		stored:   make(map[string]*adapter.URLTestHistory),
-		failed:   make(map[string]error),
+		probes:   make(map[string]finishedProbe),
 	}
 	testBatch.test(outbounds, link, interval, force)
 	b.Wait()
 	history.UpdateURLTestHistory(testBatch.stored, testBatch.deleted)
 	// After the delays, so that clients notified of a new state read both.
-	for tag := range testBatch.stored {
-		ObserveProbe(history, tag, nil)
-	}
-	for tag, err := range testBatch.failed {
-		ObserveProbe(history, tag, err)
+	for tag, probe := range testBatch.probes {
+		observeProbeAt(history, tag, probe.err, probe.at)
 	}
 	for _, outboundGroup := range testBatch.groups {
 		groupHistory := history.LoadURLTestHistory(RealTag(outboundGroup, N.NetworkTCP))
@@ -539,6 +542,7 @@ func (b *urlTestBatch) test(outbounds []adapter.Outbound, link string, interval 
 				case <-testCtx.Done():
 					testResult.err = testCtx.Err()
 				}
+				probe := finishedProbe{testResult.err, grouphealth.For(b.history).Now()}
 				if testResult.err != nil {
 					if b.ctx.Err() != nil {
 						return nil, nil
@@ -546,7 +550,7 @@ func (b *urlTestBatch) test(outbounds []adapter.Outbound, link string, interval 
 					b.logger.Debug("outbound ", tag, " unavailable: ", testResult.err)
 					b.access.Lock()
 					b.deleted = append(b.deleted, tag)
-					b.failed[tag] = testResult.err
+					b.probes[tag] = probe
 					b.access.Unlock()
 				} else {
 					b.logger.Debug("outbound ", tag, " available: ", testResult.delay, "ms")
@@ -555,6 +559,7 @@ func (b *urlTestBatch) test(outbounds []adapter.Outbound, link string, interval 
 						Time:  time.Now(),
 						Delay: testResult.delay,
 					}
+					b.probes[tag] = probe
 					b.result[tag] = testResult.delay
 					b.access.Unlock()
 				}

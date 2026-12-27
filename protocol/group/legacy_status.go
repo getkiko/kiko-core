@@ -138,7 +138,12 @@ func confirmLegacy(ctx context.Context, history *urltest.HistoryStorage, member 
 // ObserveProbe records a URL test of realTag for the members' states,
 // notifying clients when a state changes.
 func ObserveProbe(history *urltest.HistoryStorage, realTag string, err error) {
-	if grouphealth.For(history).ObserveProbe(realTag, err) && history != nil {
+	observeProbeAt(history, realTag, err, grouphealth.For(history).Now())
+}
+
+// observeProbeAt is ObserveProbe for a test that finished earlier.
+func observeProbeAt(history *urltest.HistoryStorage, realTag string, err error, finished time.Time) {
+	if grouphealth.For(history).ObserveProbeAt(realTag, err, finished) && history != nil {
 		history.NotifyUpdated()
 	}
 }
