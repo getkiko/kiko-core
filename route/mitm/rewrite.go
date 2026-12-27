@@ -52,13 +52,13 @@ func (e *Engine) scriptsFor(metadata *adapter.InboundContext) *script.Manager {
 // connection's domain, for a connection that is not decrypted.
 func (e *Engine) RejectHost(metadata *adapter.InboundContext) (string, bool) {
 	config := e.config.Load()
-	if !config.enabled || metadata.Internal || metadata.Domain == "" {
+	if !config.enabled || metadata.Internal || metadata.NamedDomain() == "" {
 		return "", false
 	}
 	if !config.scope.contains(metadata.Source.Addr, e.local) {
 		return "", false
 	}
-	authority := normalizeHost(metadata.Domain)
+	authority := normalizeHost(metadata.NamedDomain())
 	if port := metadata.Destination.Port; port != 0 && port != 443 {
 		authority += ":" + strconv.Itoa(int(port))
 	}
@@ -69,7 +69,7 @@ func (e *Engine) RejectHost(metadata *adapter.InboundContext) (string, bool) {
 // rewrite rules apply. It returns with both connections closed.
 func (e *Engine) servePlain(ctx context.Context, conn net.Conn, upstream net.Conn, redial adapter.MITMRedialFunc, metadata *adapter.InboundContext) (err error) {
 	state := metadata.MITM
-	host := metadata.Domain
+	host := metadata.NamedDomain()
 	if host == "" {
 		host = destinationAddr(metadata).String()
 	}

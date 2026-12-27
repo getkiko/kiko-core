@@ -23,7 +23,9 @@ func HTTPHost(_ context.Context, metadata *adapter.InboundContext, reader io.Rea
 		}
 	}
 	metadata.Protocol = C.ProtocolHTTP
-	if domain := M.ParseSocksaddr(request.Host).Fqdn; domain != "" {
+	domain := M.ParseSocksaddr(request.Host).Fqdn
+	metadata.SniffedNoDomain = domain == ""
+	if domain != "" {
 		metadata.Domain = domain
 	}
 	return nil

@@ -14,7 +14,7 @@ import (
 // request could be answered inside it). It goes the way of a reject rule
 // action. A miss costs a few comparisons.
 func (r *Router) rejectHost(ctx context.Context, metadata *adapter.InboundContext, rule adapter.Rule, buffers []*buf.Buffer) error {
-	if metadata.Domain == "" || metadata.MITM.Serves() {
+	if metadata.NamedDomain() == "" || metadata.MITM.Serves() {
 		return nil
 	}
 	if metadata.Protocol != C.ProtocolTLS && metadata.Destination.Port != 443 {

@@ -76,12 +76,16 @@ type InboundContext struct {
 
 	// sniffer
 
-	Protocol     string
-	Domain       string
-	Client       string
-	SniffContext any
-	SnifferNames []string
-	SniffError   error
+	Protocol string
+	Domain   string
+	// SniffedNoDomain reports that TLS, HTTP or QUIC was sniffed and named no
+	// host: Domain, if any, is only what was known before, such as the name
+	// DNS reverse mapping has for the address.
+	SniffedNoDomain bool
+	Client          string
+	SniffContext    any
+	SnifferNames    []string
+	SniffError      error
 
 	// cache
 
@@ -146,6 +150,16 @@ type InboundContext struct {
 	DestinationPortMatch         bool
 	DeferredIPCIDRMatchGroups    uint8
 	IgnoreDestinationIPCIDRMatch bool
+}
+
+// NamedDomain is Domain, or empty when the sniffed connection named no host
+// itself. What changes the connection, a destination override or decryption,
+// goes by it: a reverse mapped name is a guess, fit for matching rules only.
+func (c *InboundContext) NamedDomain() string {
+	if c.SniffedNoDomain {
+		return ""
+	}
+	return c.Domain
 }
 
 func (c *InboundContext) ResetRuleCache() {

@@ -62,7 +62,7 @@ func (e *Engine) serve(ctx context.Context, conn net.Conn, upstream net.Conn, re
 	if state.Status() == adapter.MITMStatusPlain {
 		return e.servePlain(ctx, conn, upstream, redial, metadata)
 	}
-	serverName := metadata.Domain
+	serverName := metadata.NamedDomain()
 	port := metadata.Destination.Port
 	if serverName == "" {
 		serverName = destinationAddr(metadata).String()

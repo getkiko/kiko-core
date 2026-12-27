@@ -846,9 +846,9 @@ match:
 // overrideSniffedDestination makes the sniffed domain the destination when
 // the action asks for it.
 func overrideSniffedDestination(metadata *adapter.InboundContext, action *R.RuleActionSniff) {
-	if action.OverrideDestination && M.IsDomainName(metadata.Domain) {
+	if domain := metadata.NamedDomain(); action.OverrideDestination && M.IsDomainName(domain) {
 		metadata.Destination = M.Socksaddr{
-			Fqdn: metadata.Domain,
+			Fqdn: domain,
 			Port: metadata.Destination.Port,
 		}
 	}
@@ -866,12 +866,9 @@ func (r *Router) actionSniff(
 		// later rule asking to override the destination still gets the domain
 		// sniffed before.
 		//goland:noinspection GoDeprecation
-		if action.OverrideDestination && M.IsDomainName(metadata.Domain) && metadata.Destination.Fqdn != metadata.Domain {
-			metadata.Destination = M.Socksaddr{
-				Fqdn: metadata.Domain,
-				Port: metadata.Destination.Port,
-			}
-			r.logger.DebugContext(ctx, "destination overridden by sniffed domain: ", metadata.Domain)
+		if domain := metadata.NamedDomain(); action.OverrideDestination && M.IsDomainName(domain) && metadata.Destination.Fqdn != domain {
+			overrideSniffedDestination(metadata, action)
+			r.logger.DebugContext(ctx, "destination overridden by sniffed domain: ", domain)
 			return
 		}
 		r.logger.DebugContext(ctx, "duplicate sniff skipped")

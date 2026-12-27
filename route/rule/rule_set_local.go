@@ -87,7 +87,8 @@ func (s *LocalRuleSet) IsInline() bool {
 	return s.path == ""
 }
 
-// updateOnce reads the rule set file again after a change.
+// updateOnce reads the rule set file again after a change. An unreferenced
+// rule set keeps the content: a live apply may add rules that use it.
 func (s *LocalRuleSet) updateOnce() {
 	s.sourceAccess.Lock()
 	defer s.sourceAccess.Unlock()
@@ -95,8 +96,6 @@ func (s *LocalRuleSet) updateOnce() {
 	s.setLastError(err)
 	if err != nil {
 		s.logger.Error(E.Cause(err, "reload rule-set ", s.tag))
-	} else {
-		s.Cleanup()
 	}
 }
 

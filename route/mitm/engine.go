@@ -419,12 +419,12 @@ func (e *Engine) evaluate(config *compiledConfig, metadata *adapter.InboundConte
 	case C.MITMOverrideSkip:
 		return decisionOverrideSkip
 	case C.MITMOverrideForce:
-		if metadata.Domain == "" {
+		if metadata.NamedDomain() == "" {
 			return decisionNotIncluded
 		}
 		forced = true
 	default:
-		switch config.matcher.Verdict(metadata.Domain, destinationAddr(metadata), metadata.Destination.Port) {
+		switch config.matcher.Verdict(metadata.NamedDomain(), destinationAddr(metadata), metadata.Destination.Port) {
 		case hostmatch.VerdictDecrypt:
 		case hostmatch.VerdictBuiltin:
 			return decisionBuiltin
@@ -516,8 +516,8 @@ func (e *Engine) Explain(metadata *adapter.InboundContext) (status string, reaso
 // tableHost is the skip table key of a connection: the lowercase server name,
 // or the destination address without one.
 func tableHost(metadata *adapter.InboundContext) string {
-	if metadata.Domain != "" {
-		return normalizeHost(metadata.Domain)
+	if domain := metadata.NamedDomain(); domain != "" {
+		return normalizeHost(domain)
 	}
 	return destinationAddr(metadata).String()
 }

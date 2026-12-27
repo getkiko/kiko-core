@@ -2,6 +2,7 @@ package route
 
 import (
 	"context"
+	"crypto/tls"
 	"net"
 	"net/netip"
 	"testing"
@@ -125,5 +126,47 @@ func TestPreMatchSniffOverridesDestination(t *testing.T) {
 			Destination: overrideTestAddress,
 		}, []byte("hello"))
 		requireOverridden(t, override, seen)
+	}
+}
+
+// A connection that names no host keeps its destination, whatever name DNS
+// reverse mapping has for the address, also for a later rule asking for the
+// override.
+func TestSniffWithoutDomainKeepsMappedDestination(t *testing.T) {
+	router := &Router{ctx: context.Background(), logger: log.NewNOPFactory().Logger()}
+	for name, test := range map[string]struct {
+		sniffer sniff.StreamSniffer
+		write   func(net.Conn)
+	}{
+		"http": {sniff.HTTPHost, func(conn net.Conn) {
+			_, _ = conn.Write([]byte("GET / HTTP/1.1\r\nHost: 203.0.113.7\r\n\r\n"))
+		}},
+		"tls": {sniff.TLSClientHello, func(conn net.Conn) {
+			_ = tls.Client(conn, &tls.Config{InsecureSkipVerify: true}).Handshake()
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			client, server := net.Pipe()
+			defer client.Close()
+			defer server.Close()
+			go test.write(client)
+			metadata := &adapter.InboundContext{Network: N.NetworkTCP, Destination: overrideTestAddress, Domain: "mapped.example"}
+			action := &R.RuleActionSniff{
+				StreamSniffers:      []sniff.StreamSniffer{test.sniffer},
+				Timeout:             time.Second,
+				OverrideDestination: true,
+			}
+			buffer, _, err := router.actionSniff(context.Background(), metadata, action, server, nil, nil, nil)
+			require.NoError(t, err)
+			require.NoError(t, metadata.SniffError)
+			require.NotEmpty(t, metadata.Protocol)
+			buffer.Release()
+			require.Equal(t, overrideTestAddress, metadata.Destination)
+			_, _, err = router.actionSniff(context.Background(), metadata, action, server, nil, nil, nil)
+			require.NoError(t, err)
+			require.Equal(t, overrideTestAddress, metadata.Destination)
+			require.Equal(t, "mapped.example", metadata.Domain, "rules still match the mapped domain")
+			require.Empty(t, metadata.NamedDomain())
+		})
 	}
 }
