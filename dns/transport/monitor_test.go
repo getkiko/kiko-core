@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -311,5 +312,83 @@ func TestMonitorTLSHandshakeFailure(t *testing.T) {
 	q, _ := m.Get(trace.ID())
 	if err == nil || q.Attempts[0].Error == nil || q.Attempts[0].Error.Stage != "dial_or_handshake" {
 		t.Fatalf("handshake: %+v", q)
+	}
+}
+
+type recordingDialer struct {
+	monitorDialer
+	access sync.Mutex
+	conns  []net.Conn
+}
+
+func (d *recordingDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	conn, err := d.monitorDialer.DialContext(ctx, network, destination)
+	if err == nil {
+		d.access.Lock()
+		d.conns = append(d.conns, conn)
+		d.access.Unlock()
+	}
+	return conn, err
+}
+
+// The monitor forgets the connection of a reuse probe once the probe ends.
+func TestMonitorForgetsReuseProbeConnection(t *testing.T) {
+	ctx, _ := monitorTest(t)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				for {
+					request, err := ReadMessage(conn)
+					if err != nil {
+						return
+					}
+					response := new(dns.Msg)
+					response.SetReply(request)
+					if WriteMessage(conn, request.Id, response) != nil {
+						return
+					}
+				}
+			}()
+		}
+	}()
+	dialer := &recordingDialer{}
+	transport := NewTCPRaw(boxDNS.NewTransportAdapter("tcp", "resolver", nil), dialer, M.SocksaddrFromNet(listener.Addr()))
+	defer transport.multiplexer.Close()
+	queryCtx, trace, request := monitorQuery(t, ctx, transport)
+	response, err := transport.Exchange(queryCtx, request)
+	trace.End(response, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The query and the probe it started each used a connection of their own.
+	deadline := time.Now().Add(3 * time.Second)
+	for transport.multiplexer.reuseState.Load() != reuseStateSupported {
+		if time.Now().After(deadline) {
+			t.Fatal("the probe did not finish")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	dialer.access.Lock()
+	defer dialer.access.Unlock()
+	if len(dialer.conns) != 2 {
+		t.Fatalf("%d connections", len(dialer.conns))
+	}
+	for i, conn := range dialer.conns {
+		for dnsmonitor.ConnectionOf(ctx, conn) != nil {
+			if time.Now().After(deadline) {
+				t.Fatalf("connection %d is still recorded", i)
+			}
+			time.Sleep(time.Millisecond)
+		}
 	}
 }

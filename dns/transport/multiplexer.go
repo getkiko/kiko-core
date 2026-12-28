@@ -368,6 +368,7 @@ func (m *queryMultiplexer) executeReuseProbe(ctx context.Context, questionName s
 	}
 	defer conn.Close()
 	connection := dnsmonitor.Freeze(probeCtx, conn, m.options.protocol, m.options.endpoint)
+	defer connection.Release()
 	attemptA.Bind(connection, false)
 	attemptB.Bind(connection, true)
 	stop := context.AfterFunc(probeCtx, func() { conn.Close() })
