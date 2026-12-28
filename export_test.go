@@ -26,3 +26,13 @@ func SetLiveInboundsStartedHook(hook func()) func() {
 		liveInboundsStartedHook = nil
 	}
 }
+
+// SetLiveRulesCommittedHook sets a function that a live apply runs once its
+// rules are in use and before the callbacks of the rule sets run, and returns
+// a function that removes it.
+func SetLiveRulesCommittedHook(hook func()) func() {
+	liveRulesCommittedHook = hook
+	return func() {
+		liveRulesCommittedHook = nil
+	}
+}

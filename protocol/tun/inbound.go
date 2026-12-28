@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -28,6 +29,14 @@ import (
 
 	"go4.org/netipx"
 )
+
+// newTun opens the interface; tests replace it.
+var newTun = func(options tun.Options) (tun.Tun, error) { return tun.New(options) }
+
+// canUpdateRoutes is whether a running interface can take other routes. On
+// Windows sing-tun first deletes all routes of the interface, those of its
+// own addresses too, and leaves it without any when one cannot be deleted.
+var canUpdateRoutes = C.IsLinux || C.IsDarwin
 
 func RegisterInbound(registry *inbound.Registry) {
 	inbound.Register[option.TunInboundOptions](registry, C.TypeTun, NewInbound)
@@ -58,6 +67,14 @@ type Inbound struct {
 	routeExcludeRuleSet    []adapter.RuleSet
 	routeAddressSet        []*netipx.IPSet
 	routeExcludeAddressSet []*netipx.IPSet
+
+	// routeAccess guards the options the interface routes by (routeOptions),
+	// whether it may set routes (routeActive), from its start to its closing,
+	// and whether its routes are unknown as setting them failed (routeBroken).
+	routeAccess  sync.Mutex
+	routeActive  bool
+	routeBroken  bool
+	routeOptions tun.Options
 }
 
 func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.TunInboundOptions) (adapter.Inbound, error) {
@@ -387,6 +404,12 @@ func (t *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			}
 		}
 		if !t.usePlatformInterface {
+			var updateRoutes adapter.RuleSetUpdateCallback
+			if t.autoRedirect != nil {
+				updateRoutes = t.updateRouteAddressSet
+			} else {
+				updateRoutes = t.updateRouteOptions
+			}
 			for _, routeRuleSet := range t.routeRuleSet {
 				ipSets := routeRuleSet.ExtractIPSet()
 				if len(ipSets) == 0 {
@@ -394,13 +417,11 @@ func (t *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 				}
 				routeRuleSet.IncRef()
 				t.routeAddressSet = append(t.routeAddressSet, ipSets...)
-				if t.autoRedirect != nil {
-					callback := routeRuleSet.RegisterCallback(t.updateRouteAddressSet)
-					scope.Add(func() error {
-						routeRuleSet.UnregisterCallback(callback)
-						return nil
-					})
-				}
+				callback := routeRuleSet.RegisterCallback(updateRoutes)
+				scope.Add(func() error {
+					routeRuleSet.UnregisterCallback(callback)
+					return nil
+				})
 			}
 			for _, routeExcludeRuleSet := range t.routeExcludeRuleSet {
 				ipSets := routeExcludeRuleSet.ExtractIPSet()
@@ -409,50 +430,39 @@ func (t *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 				}
 				routeExcludeRuleSet.IncRef()
 				t.routeExcludeAddressSet = append(t.routeExcludeAddressSet, ipSets...)
-				if t.autoRedirect != nil {
-					callback := routeExcludeRuleSet.RegisterCallback(t.updateRouteAddressSet)
-					scope.Add(func() error {
-						routeExcludeRuleSet.UnregisterCallback(callback)
-						return nil
-					})
-				}
+				callback := routeExcludeRuleSet.RegisterCallback(updateRoutes)
+				scope.Add(func() error {
+					routeExcludeRuleSet.UnregisterCallback(callback)
+					return nil
+				})
 			}
 		}
 		var tunInterface tun.Tun
 		monitor := taskmonitor.New(t.logger, C.StartTimeout)
 		tunOptions := t.tunOptions
-		if t.autoRedirect == nil {
-			for _, ipSet := range t.routeAddressSet {
-				for _, prefix := range ipSet.Prefixes() {
-					if prefix.Addr().Is4() {
-						tunOptions.Inet4RouteAddress = append(tunOptions.Inet4RouteAddress, prefix)
-					} else {
-						tunOptions.Inet6RouteAddress = append(tunOptions.Inet6RouteAddress, prefix)
-					}
-				}
-			}
-			for _, ipSet := range t.routeExcludeAddressSet {
-				for _, prefix := range ipSet.Prefixes() {
-					if prefix.Addr().Is4() {
-						tunOptions.Inet4RouteExcludeAddress = append(tunOptions.Inet4RouteExcludeAddress, prefix)
-					} else {
-						tunOptions.Inet6RouteExcludeAddress = append(tunOptions.Inet6RouteExcludeAddress, prefix)
-					}
-				}
-			}
+		if !t.usePlatformInterface && t.autoRedirect == nil {
+			t.addRuleSetRoutes(&tunOptions)
 		}
 		monitor.Start("open interface")
 		if t.usePlatformInterface {
 			tunInterface, err = t.platformInterface.OpenInterface(&tunOptions, t.platformOptions)
 		} else {
-			tunInterface, err = tun.New(tunOptions)
+			tunInterface, err = newTun(tunOptions)
 		}
 		monitor.Finish()
 		t.tunOptions.Name = tunOptions.Name
 		if err != nil {
 			return E.Cause(err, "configure tun interface")
 		}
+		t.routeOptions = tunOptions
 		scope.Add(tunInterface.Close)
+		scope.Add(func() error {
+			// Routes set after the closing would stay behind.
+			t.routeAccess.Lock()
+			t.routeActive = false
+			t.routeAccess.Unlock()
+			return nil
+		})
 		t.logger.Trace("creating stack")
 		t.tunIf = tunInterface
 		if t.platformInterface != nil {
@@ -500,6 +510,13 @@ func (t *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		if err != nil {
 			return E.Cause(err, "starting TUN interface")
 		}
+		if !t.usePlatformInterface && t.autoRedirect == nil {
+			t.routeAccess.Lock()
+			t.routeActive = true
+			t.routeAccess.Unlock()
+			// The rule sets may have changed since the interface opened.
+			t.updateRouteOptions(nil)
+		}
 		if t.autoRedirect != nil {
 			scope.Add(t.autoRedirect.Close)
 			monitor.Start("initialize auto-redirect")
@@ -521,6 +538,93 @@ func (t *Inbound) updateRouteAddressSet(it adapter.RuleSet) {
 	t.autoRedirect.UpdateRouteAddressSet()
 	t.routeAddressSet = nil
 	t.routeExcludeAddressSet = nil
+}
+
+// FixedRouteRuleSets are the route rule sets whose changes take a restart to
+// reach the routes of the interface: only macOS and, with auto_route, Linux
+// change them while it runs. With auto_redirect the firewall follows the rule
+// sets instead.
+func (t *Inbound) FixedRouteRuleSets() []string {
+	switch {
+	case t.usePlatformInterface, t.enableAutoRedirect:
+		return nil
+	case canUpdateRoutes && (t.tunOptions.AutoRoute || C.IsDarwin):
+		return nil
+	case C.IsWindows && !t.tunOptions.AutoRoute:
+		// The interface has no routes.
+		return nil
+	}
+	return common.Map(slices.Concat(t.routeRuleSet, t.routeExcludeRuleSet), adapter.RuleSet.Name)
+}
+
+// addRuleSetRoutes sets the route addresses of options to the configured
+// ones and those of the route rule sets.
+func (t *Inbound) addRuleSetRoutes(options *tun.Options) {
+	add := func(inet4Address, inet6Address []netip.Prefix, ruleSets []adapter.RuleSet) ([]netip.Prefix, []netip.Prefix) {
+		inet4Address, inet6Address = slices.Clone(inet4Address), slices.Clone(inet6Address)
+		for _, ipSet := range common.FlatMap(ruleSets, adapter.RuleSet.ExtractIPSet) {
+			for _, prefix := range ipSet.Prefixes() {
+				if prefix.Addr().Is4() {
+					inet4Address = append(inet4Address, prefix)
+				} else {
+					inet6Address = append(inet6Address, prefix)
+				}
+			}
+		}
+		// Linux refuses to add a route twice.
+		return common.Uniq(inet4Address), common.Uniq(inet6Address)
+	}
+	options.Inet4RouteAddress, options.Inet6RouteAddress = add(t.tunOptions.Inet4RouteAddress, t.tunOptions.Inet6RouteAddress, t.routeRuleSet)
+	options.Inet4RouteExcludeAddress, options.Inet6RouteExcludeAddress = add(t.tunOptions.Inet4RouteExcludeAddress, t.tunOptions.Inet6RouteExcludeAddress, t.routeExcludeRuleSet)
+}
+
+// updateRouteOptions sets the routes of the interface again after a route
+// rule set changed, without auto_redirect.
+func (t *Inbound) updateRouteOptions(adapter.RuleSet) {
+	t.routeAccess.Lock()
+	defer t.routeAccess.Unlock()
+	if !t.routeActive {
+		return
+	}
+	options := t.routeOptions
+	t.addRuleSetRoutes(&options)
+	// Setting the routes drops them for a moment: only do so for others.
+	if !t.routeBroken && sameRoutes(&t.routeOptions, &options) {
+		return
+	}
+	if len(t.FixedRouteRuleSets()) > 0 {
+		t.logger.Warn("the addresses of the route rule-sets changed: the routes follow after a restart")
+		return
+	}
+	err := t.tunIf.UpdateRouteOptions(options)
+	if err == nil {
+		t.routeOptions = options
+		t.routeBroken = false
+		t.logger.Info("updated routes from rule-sets")
+		return
+	}
+	t.logger.Error(E.Cause(err, "update routes from rule-sets"))
+	err = t.tunIf.UpdateRouteOptions(t.routeOptions)
+	t.routeBroken = err != nil
+	if err != nil {
+		t.logger.Error(E.Cause(err, "restore routes"))
+	}
+}
+
+// sameRoutes reports whether the interface gets the same routes from both
+// options.
+func sameRoutes(oldOptions, newOptions *tun.Options) bool {
+	oldRanges, err := oldOptions.BuildAutoRouteRanges(false)
+	if err != nil {
+		return false
+	}
+	newRanges, err := newOptions.BuildAutoRouteRanges(false)
+	if err != nil {
+		return false
+	}
+	slices.SortFunc(oldRanges, netip.Prefix.Compare)
+	slices.SortFunc(newRanges, netip.Prefix.Compare)
+	return slices.Equal(oldRanges, newRanges)
 }
 
 func (t *Inbound) InterfaceUpdated(ctx context.Context) {

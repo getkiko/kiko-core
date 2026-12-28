@@ -479,17 +479,36 @@ func TestLocalRuleSetReappliesOverridesOnReload(t *testing.T) {
 	require.Equal(t, uint8(3), source.Version)
 	require.Equal(t, []string{"a.test", "c.test"}, []string(source.Options.Rules[0].DefaultOptions.Domain))
 
-	require.NoError(t, ruleSet.ReloadOverrides(nil))
-	require.True(t, ruleSet.Match(&adapter.InboundContext{Domain: "a.test"}))
-	require.False(t, ruleSet.Match(&adapter.InboundContext{Domain: "added.test"}))
+	// A reload takes effect when it is committed, and not when it is closed.
+	var updates int
+	ruleSet.RegisterCallback(func(adapter.RuleSet) { updates++ })
+	for _, commit := range []bool{false, true} {
+		reload, err := ruleSet.PrepareReload(option.RuleSet{})
+		require.NoError(t, err)
+		require.True(t, reload.Metadata().ContainsNonIPCIDRRule)
+		require.False(t, ruleSet.Match(&adapter.InboundContext{Domain: "a.test"}))
+		require.False(t, ruleSet.sourceAccess.TryLock())
+		if commit {
+			reload.Commit()
+		}
+		// The callbacks run at the end.
+		require.Zero(t, updates)
+		reload.Close()
+		reload.Close()
+		require.Equal(t, commit, ruleSet.Match(&adapter.InboundContext{Domain: "a.test"}))
+		require.Equal(t, !commit, ruleSet.Match(&adapter.InboundContext{Domain: "added.test"}))
+	}
+	require.Equal(t, 1, updates)
 
 	// Overrides that fail to build keep the previous ones.
 	bad := &option.RuleSetOverrides{Add: []option.HeadlessRule{defaultRule(func(r *option.DefaultHeadlessRule) {
 		r.DomainRegex = badoption.Listable[string]{"("}
 	})}}
-	require.ErrorContains(t, ruleSet.ReloadOverrides(bad), "overrides.add")
+	_, err = ruleSet.PrepareReload(option.RuleSet{Overrides: bad})
+	require.ErrorContains(t, err, "overrides.add")
 	require.True(t, ruleSet.Match(&adapter.InboundContext{Domain: "a.test"}))
 	require.Nil(t, ruleSet.overrides)
+	require.NoError(t, ruleSet.Update(context.Background()))
 }
 
 func TestInlineRuleSetOverrides(t *testing.T) {
@@ -514,19 +533,32 @@ func TestInlineRuleSetOverrides(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{"a.test", "b.test"}, []string(source.Options.Rules[0].DefaultOptions.Domain))
 
-	require.NoError(t, ruleSet.ReloadInline([]option.HeadlessRule{defaultRule(func(r *option.DefaultHeadlessRule) {
-		r.Domain = badoption.Listable[string]{"a.test", "c.test"}
-	})}, removeOverrides(func(r *option.DefaultHeadlessRule) {
-		r.Domain = badoption.Listable[string]{"c.test"}
-	})))
+	_, err = ruleSet.PrepareReload(option.RuleSet{})
+	require.ErrorContains(t, err, "empty inline rule-set")
+	reload, err := ruleSet.PrepareReload(option.RuleSet{
+		InlineOptions: option.PlainRuleSet{Rules: []option.HeadlessRule{defaultRule(func(r *option.DefaultHeadlessRule) {
+			r.Domain = badoption.Listable[string]{"a.test", "c.test"}
+		})}},
+		Overrides: removeOverrides(func(r *option.DefaultHeadlessRule) {
+			r.Domain = badoption.Listable[string]{"c.test"}
+		}),
+	})
+	require.NoError(t, err)
+	reload.Commit()
+	reload.Close()
 	require.True(t, ruleSet.Match(&adapter.InboundContext{Domain: "a.test"}))
 	require.False(t, ruleSet.Match(&adapter.InboundContext{Domain: "c.test"}))
+	source, err = ruleSet.SourceContent(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, []string{"a.test", "c.test"}, []string(source.Options.Rules[0].DefaultOptions.Domain))
 }
 
 type overridesTestCache struct {
 	adapter.CacheFile
 	access sync.Mutex
 	saved  map[string]*adapter.SavedBinary
+	// failSave makes saving fail.
+	failSave bool
 }
 
 func (c *overridesTestCache) LoadRuleSet(tag string) *adapter.SavedBinary {
@@ -542,6 +574,9 @@ func (c *overridesTestCache) LoadRuleSet(tag string) *adapter.SavedBinary {
 func (c *overridesTestCache) SaveRuleSet(tag string, set *adapter.SavedBinary) error {
 	c.access.Lock()
 	defer c.access.Unlock()
+	if c.failSave {
+		return os.ErrPermission
+	}
 	c.saved[tag] = set
 	return nil
 }
@@ -650,10 +685,54 @@ func TestRemoteRuleSetReappliesOverrides(t *testing.T) {
 
 	// New overrides apply to the cached content without a download.
 	requests := upstream.requests.Load()
-	require.NoError(t, ruleSet.ReloadOverrides(nil))
+	reload, err := ruleSet.PrepareReload(option.RuleSet{})
+	require.NoError(t, err)
+	reload.Commit()
+	reload.Close()
 	require.Equal(t, requests, upstream.requests.Load())
 	require.True(t, ruleSet.Match(&adapter.InboundContext{Domain: "a.test"}))
 	require.False(t, ruleSet.Match(&adapter.InboundContext{Domain: "added.test"}))
+
+	// During the callbacks of a download, new overrides wait for it.
+	upstream.set(`{"version":3,"rules":[{"domain":["e.test"]}]}`, `"v2.1"`, 0)
+	type result struct {
+		reload *PreparedReload
+		err    error
+	}
+	prepared := make(chan result, 1)
+	callback := ruleSet.RegisterCallback(func(adapter.RuleSet) {
+		go func() {
+			reload, err := ruleSet.PrepareReload(option.RuleSet{})
+			prepared <- result{reload, err}
+		}()
+		select {
+		case early := <-prepared:
+			t.Errorf("did not wait: %v", early.err)
+			prepared <- early
+		case <-time.After(50 * time.Millisecond):
+		}
+	})
+	require.NoError(t, ruleSet.Update(context.Background()))
+	ruleSet.UnregisterCallback(callback)
+	late := <-prepared
+	require.NoError(t, late.err)
+	late.reload.Close()
+
+	// A download that the cache file failed to save is newer than what the
+	// cache file holds, which does not come back.
+	cache.failSave = true
+	upstream.set(`{"version":3,"rules":[{"domain":["d.test"]}]}`, `"v3"`, 0)
+	require.NoError(t, ruleSet.Update(context.Background()))
+	_, err = ruleSet.PrepareReload(option.RuleSet{})
+	require.ErrorIs(t, err, ErrRuleSetNoContent)
+	require.True(t, ruleSet.Match(&adapter.InboundContext{Domain: "d.test"}))
+
+	// Nor does it count as up to date once the server has nothing newer: a
+	// restart would keep it for a whole update interval.
+	cache.failSave = false
+	stale := *cache.LoadRuleSet("remote")
+	require.NoError(t, ruleSet.Update(context.Background()))
+	require.Equal(t, stale, *cache.LoadRuleSet("remote"))
 }
 
 func TestRemoteRuleSetLoadsCacheWithOverrides(t *testing.T) {
@@ -673,21 +752,24 @@ func TestRemoteRuleSetLoadsCacheWithOverrides(t *testing.T) {
 	}
 	// Restoring the cache is a load of the saved content.
 	require.NoError(t, ruleSet.lock(context.Background()))
-	require.NoError(t, ruleSet.loadBytes(ruleSet.savedContent()))
+	require.NoError(t, ruleSet.loadBytes(cache.saved["remote"].Content))
+	ruleSet.setSource(cache.saved["remote"].Content)
 	ruleSet.unlock()
 	require.False(t, ruleSet.Match(&adapter.InboundContext{Domain: "a.test"}))
 	require.True(t, ruleSet.Match(&adapter.InboundContext{Domain: "b.test"}))
-	require.True(t, ruleSet.HasSavedContent())
+	reload, err := ruleSet.PrepareReload(option.RuleSet{Overrides: ruleSet.overrides})
+	require.NoError(t, err)
+	reload.Close()
 
 	// Without saved content new overrides do not download: the live apply
 	// restarts instead.
 	ruleSet.cacheFile = nil
-	require.False(t, ruleSet.HasSavedContent())
-	require.Error(t, ruleSet.ReloadOverrides(nil))
+	_, err = ruleSet.PrepareReload(option.RuleSet{})
+	require.ErrorIs(t, err, ErrRuleSetNoContent)
 	require.Zero(t, upstream.requests.Load())
 	require.False(t, ruleSet.Match(&adapter.InboundContext{Domain: "a.test"}))
 	require.NotNil(t, ruleSet.overrides)
-	_, err := ruleSet.SourceContent(context.Background())
+	_, err = ruleSet.SourceContent(context.Background())
 	require.ErrorIs(t, err, os.ErrNotExist)
 }
 

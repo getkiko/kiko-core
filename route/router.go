@@ -205,10 +205,10 @@ func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		r.network.Initialize(r.ruleSets)
 		for _, ruleSet := range r.ruleSets {
 			ruleSet.RegisterCallback(func(adapter.RuleSet) {
-				r.updateRuleSetNeedFindProcess()
+				r.UpdateRuleSetNeedFindProcess()
 			})
 		}
-		r.updateRuleSetNeedFindProcess()
+		r.UpdateRuleSetNeedFindProcess()
 		if r.NeedFindProcess() || r.hasUpdatableRuleSet {
 			if r.platformInterface != nil && r.platformInterface.UsePlatformConnectionOwnerFinder() {
 				r.processSearcher = newPlatformSearcher(r.platformInterface)
@@ -350,7 +350,10 @@ func (r *Router) RequireFindProcess() {
 	r.needFindProcess.Store(true)
 }
 
-func (r *Router) updateRuleSetNeedFindProcess() {
+// UpdateRuleSetNeedFindProcess turns process matching on or off for the
+// content the rule sets have now. Their callbacks do so too, but a live apply
+// runs those only once its rules are in use.
+func (r *Router) UpdateRuleSetNeedFindProcess() {
 	r.ruleSetNeedFindProcessAccess.Lock()
 	defer r.ruleSetNeedFindProcessAccess.Unlock()
 	r.ruleSetNeedFindProcess.Store(slices.ContainsFunc(r.ruleSets, func(ruleSet adapter.RuleSet) bool {

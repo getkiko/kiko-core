@@ -3,7 +3,10 @@ package box
 import (
 	"bytes"
 	"context"
+	"errors"
+	"net/netip"
 	"reflect"
+	"slices"
 	"strconv"
 	"time"
 
@@ -13,12 +16,15 @@ import (
 	"github.com/sagernet/sing-box/dns"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/route"
+	"github.com/sagernet/sing-box/route/rule"
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	F "github.com/sagernet/sing/common/format"
 	"github.com/sagernet/sing/common/json"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
+
+	"go4.org/netipx"
 )
 
 var _ adapter.LiveConfigApplier = (*Box)(nil)
@@ -35,6 +41,9 @@ var (
 	// liveInboundsStartedHook runs in tests while the new inbounds listen
 	// and their rules are not committed yet.
 	liveInboundsStartedHook func()
+	// liveRulesCommittedHook runs in tests once the new rules are in use and
+	// before the callbacks of the rule sets run.
+	liveRulesCommittedHook func()
 )
 
 // LiveSnapshot returns the configuration applied by the last successful live
@@ -76,7 +85,15 @@ func (s *Box) ApplyLiveConfig(ctx context.Context, content []byte, revision int6
 	if reason != "" {
 		return adapter.LiveConfigResult{RestartRequired: true, Reason: reason}, nil
 	}
-	err = s.applyLive(oldOptions, newOptions)
+	ruleSets, reason, err := s.prepareRuleSets(common.PtrValueOrDefault(oldOptions.Route).RuleSet, common.PtrValueOrDefault(newOptions.Route).RuleSet)
+	if err != nil {
+		return adapter.LiveConfigResult{}, err
+	}
+	if reason != "" {
+		return adapter.LiveConfigResult{RestartRequired: true, Reason: reason}, nil
+	}
+	defer ruleSets.close()
+	err = s.applyLive(oldOptions, newOptions, ruleSets)
 	if err != nil {
 		return adapter.LiveConfigResult{}, err
 	}
@@ -147,10 +164,6 @@ func (s *Box) liveRestartReason(oldOptions, newOptions option.Options) (string, 
 	if err != nil || reason != "" {
 		return reason, err
 	}
-	reason, err = s.ruleSetOverridesRestartReason(oldRoute.RuleSet, newRoute.RuleSet)
-	if err != nil || reason != "" {
-		return reason, err
-	}
 	if route.NeedFindProcess(newRoute, newDNS) && !s.router.NeedFindProcess() {
 		return "new rules need process matching, restart required", nil
 	}
@@ -199,7 +212,7 @@ func liveServices(services []option.Service) []option.Service {
 }
 
 // liveRuleSets are rule sets without their overrides and the rules of the
-// inline ones, which a live apply reloads in place (reloadRuleSets).
+// inline ones, which a live apply reloads in place (prepareRuleSets).
 func liveRuleSets(ruleSets []option.RuleSet) []option.RuleSet {
 	ruleSets = append([]option.RuleSet(nil), ruleSets...)
 	for i := range ruleSets {
@@ -211,18 +224,47 @@ func liveRuleSets(ruleSets []option.RuleSet) []option.RuleSet {
 	return ruleSets
 }
 
-type liveInlineRuleSet interface {
-	ReloadInline(rules []option.HeadlessRule, overrides *option.RuleSetOverrides) error
+// liveRuleSet is a rule set that a live apply gives new inline rules or
+// overrides.
+type liveRuleSet interface {
+	PrepareReload(options option.RuleSet) (*rule.PreparedReload, error)
 }
 
-type liveOverridesRuleSet interface {
-	ReloadOverrides(overrides *option.RuleSetOverrides) error
+// liveFixedRoutes is a TUN inbound that keeps the routes it started with
+// when the rule sets they come from change.
+type liveFixedRoutes interface {
+	FixedRouteRuleSets() []string
 }
 
-// liveSavedContentRuleSet is a remote rule set, which reapplies overrides
-// to saved content only.
-type liveSavedContentRuleSet interface {
-	HasSavedContent() bool
+// liveRuleSetReloads are the rule sets a live apply changes. They hold off
+// other updates of those rule sets until close.
+type liveRuleSetReloads struct {
+	tags    []string
+	reloads []*rule.PreparedReload
+}
+
+// metadata is what the DNS rules of the live apply are built for.
+func (r *liveRuleSetReloads) metadata() map[string]adapter.RuleSetMetadata {
+	metadata := make(map[string]adapter.RuleSetMetadata, len(r.tags))
+	for i, tag := range r.tags {
+		metadata[tag] = r.reloads[i].Metadata()
+	}
+	return metadata
+}
+
+// commit puts the changes in use, without the callbacks of the rule sets.
+func (r *liveRuleSetReloads) commit() {
+	for _, reload := range r.reloads {
+		reload.Commit()
+	}
+}
+
+// close runs the callbacks of the changes that were committed, which may
+// take a while, and drops them otherwise.
+func (r *liveRuleSetReloads) close() {
+	for _, reload := range r.reloads {
+		reload.Close()
+	}
 }
 
 // ruleSetChanges reports, per rule set of newSets, whether its overrides or
@@ -248,90 +290,68 @@ func (s *Box) ruleSetChanges(oldSets, newSets []option.RuleSet) ([]bool, error) 
 	return changes, nil
 }
 
-// ruleSetOverridesRestartReason asks for a restart when a remote rule set
-// without saved content gets new overrides: applying them would mean a
-// download within the live apply.
-func (s *Box) ruleSetOverridesRestartReason(oldSets, newSets []option.RuleSet) (string, error) {
+// prepareRuleSets builds the inline rules and the overrides of newSets that
+// changed. liveRestartReason has made sure both lists hold the same rule
+// sets in the same order. The reason asks for a restart when a remote rule
+// set would need a download for its new overrides, or a TUN cannot change the
+// routes it took from a rule set.
+func (s *Box) prepareRuleSets(oldSets, newSets []option.RuleSet) (reloads *liveRuleSetReloads, reason string, err error) {
 	changes, err := s.ruleSetChanges(oldSets, newSets)
 	if err != nil {
-		return "", err
+		return nil, "", err
 	}
-	for i, ruleSet := range newSets {
-		if !changes[i] || ruleSet.Type != C.RuleSetTypeRemote {
-			continue
-		}
-		for _, tag := range ruleSet.Tag {
-			current, loaded := s.router.RuleSet(tag)
-			if !loaded {
-				continue
-			}
-			if saved, isRemote := current.(liveSavedContentRuleSet); isRemote && !saved.HasSavedContent() {
-				return "overrides of rule set " + tag + " changed, restart required", nil
+	fixedRoutes := make(map[string]bool)
+	for _, inbound := range s.inbound.Inbounds() {
+		if user, isUser := inbound.(liveFixedRoutes); isUser {
+			for _, tag := range user.FixedRouteRuleSets() {
+				fixedRoutes[tag] = true
 			}
 		}
 	}
-	return "", nil
-}
-
-// reloadRuleSet gives one running rule set new inline rules or overrides.
-func (s *Box) reloadRuleSet(tag string, ruleSet option.RuleSet) error {
-	current, loaded := s.router.RuleSet(tag)
-	if !loaded {
-		return E.New("rule-set ", tag, " cannot be reloaded")
-	}
-	if ruleSet.Type == C.RuleSetTypeInline {
-		reloader, canReload := current.(liveInlineRuleSet)
-		if !canReload {
-			return E.New("rule-set ", tag, " cannot be reloaded")
+	reloads = &liveRuleSetReloads{}
+	defer func() {
+		if err != nil || reason != "" {
+			reloads.close()
+			reloads = nil
 		}
-		return reloader.ReloadInline(ruleSet.InlineOptions.Rules, ruleSet.Overrides)
-	}
-	reloader, canReload := current.(liveOverridesRuleSet)
-	if !canReload {
-		return E.New("rule-set ", tag, " cannot be reloaded")
-	}
-	return reloader.ReloadOverrides(ruleSet.Overrides)
-}
-
-// reloadRuleSets gives the running rule sets the inline rules and the
-// overrides of newSets that changed. liveRestartReason has made sure both
-// lists hold the same rule sets in the same order. On failure the rule
-// sets already reloaded get their old options back; otherwise the returned
-// rollback does that, for a live apply that fails later.
-func (s *Box) reloadRuleSets(oldSets, newSets []option.RuleSet) (rollback func(), err error) {
-	changes, err := s.ruleSetChanges(oldSets, newSets)
-	if err != nil {
-		return nil, err
-	}
-	type reloaded struct {
-		tag     string
-		options option.RuleSet
-	}
-	var done []reloaded
-	rollback = func() {
-		for i := len(done) - 1; i >= 0; i-- {
-			rErr := s.reloadRuleSet(done[i].tag, done[i].options)
-			if rErr != nil {
-				s.logger.Error(E.Cause(rErr, "live apply: restore rule-set ", done[i].tag))
-			}
-		}
-		done = nil
-	}
+	}()
 	for i, ruleSet := range newSets {
 		if !changes[i] {
 			continue
 		}
 		for _, tag := range ruleSet.Tag {
-			err = s.reloadRuleSet(tag, ruleSet)
-			if err != nil {
-				rollback()
-				return nil, E.Cause(err, "reload rule-set ", tag)
+			current, loaded := s.router.RuleSet(tag)
+			if !loaded {
+				return reloads, "", E.New("rule-set not found: ", tag)
 			}
-			done = append(done, reloaded{tag: tag, options: oldSets[i]})
-			s.logger.Info("live apply: reloaded rule-set ", tag)
+			reloader, canReload := current.(liveRuleSet)
+			if !canReload {
+				return reloads, "", E.New("rule-set ", tag, " cannot be reloaded")
+			}
+			reload, err := reloader.PrepareReload(ruleSet)
+			if errors.Is(err, rule.ErrRuleSetNoContent) {
+				return reloads, "overrides of rule set " + tag + " changed, restart required", nil
+			}
+			if err != nil {
+				return reloads, "", E.Cause(err, "reload rule-set ", tag)
+			}
+			reloads.tags = append(reloads.tags, tag)
+			reloads.reloads = append(reloads.reloads, reload)
+			if fixedRoutes[tag] && !sameAddresses(current.ExtractIPSet(), reload.ExtractIPSet()) {
+				return reloads, "TUN changed, restart required", nil
+			}
 		}
 	}
-	return rollback, nil
+	return reloads, "", nil
+}
+
+func sameAddresses(oldSets, newSets []*netipx.IPSet) bool {
+	prefixes := func(sets []*netipx.IPSet) []netip.Prefix {
+		prefixes := common.FlatMap(sets, (*netipx.IPSet).Prefixes)
+		slices.SortFunc(prefixes, netip.Prefix.Compare)
+		return slices.Compact(prefixes)
+	}
+	return slices.Equal(prefixes(oldSets), prefixes(newSets))
 }
 
 func liveRouteRest(options option.RouteOptions) *option.RouteOptions {
@@ -520,7 +540,7 @@ func dnsServerTag(index int, options option.DNSServerOptions) string {
 	return F.ToString(index)
 }
 
-func (s *Box) applyLive(oldOptions, newOptions option.Options) error {
+func (s *Box) applyLive(oldOptions, newOptions option.Options, ruleSets *liveRuleSetReloads) error {
 	newRoute := common.PtrValueOrDefault(newOptions.Route)
 	newDNS := common.PtrValueOrDefault(newOptions.DNS)
 
@@ -657,8 +677,8 @@ func (s *Box) applyLive(oldOptions, newOptions option.Options) error {
 		if committed {
 			return
 		}
-		for _, rule := range routeRules {
-			_ = rule.Close()
+		for _, routeRule := range routeRules {
+			_ = routeRule.Close()
 		}
 		dnsRules.Close()
 		outboundStaging.Discard()
@@ -760,7 +780,7 @@ func (s *Box) applyLive(oldOptions, newOptions option.Options) error {
 	if err != nil {
 		return err
 	}
-	dnsRules, err = s.dnsRouter.BuildRules(stagingCtx, transportStaging.View(), newDNS.Rules)
+	dnsRules, err = s.dnsRouter.BuildRules(stagingCtx, transportStaging.View(), newDNS.Rules, ruleSets.metadata())
 	if err != nil {
 		return err
 	}
@@ -794,36 +814,47 @@ func (s *Box) applyLive(oldOptions, newOptions option.Options) error {
 	if liveInboundsStartedHook != nil {
 		liveInboundsStartedHook()
 	}
-	rollbackRuleSets, err := s.reloadRuleSets(common.PtrValueOrDefault(oldOptions.Route).RuleSet, newRoute.RuleSet)
-	if err != nil {
-		return err
+	if s.dnsRouter.Outdated(dnsRules) {
+		dnsRules.Close()
+		dnsRules, err = s.dnsRouter.BuildRules(stagingCtx, transportStaging.View(), newDNS.Rules, ruleSets.metadata())
+		if err != nil {
+			return err
+		}
 	}
 	if route.NeedFindProcess(newRoute, newDNS) {
 		s.router.RequireFindProcess()
 	}
 	oldDNSRules, err := s.dnsRouter.SwapRules(dnsRules)
 	if err != nil {
-		rollbackRuleSets()
 		return err
 	}
 	committed = true
+	ruleSets.commit()
+	s.router.UpdateRuleSetNeedFindProcess()
 	commitMITM()
 	commitScripts()
 	retiredOutbounds := outboundStaging.Commit()
 	retiredTransports := transportStaging.Commit()
 	oldRouteRules := s.router.SwapRules(routeRules)
 	s.dnsRouter.ClearCache()
+	if liveRulesCommittedHook != nil {
+		liveRulesCommittedHook()
+	}
 	inboundStaging.Commit()
+	ruleSets.close()
 	if len(inboundChanges.removed) > 0 || len(inboundChanges.created) > 0 {
 		s.logger.Info("live apply: closed ", len(inboundChanges.removed), " and started ", len(inboundChanges.created), " inbound(s)")
 	}
+	for _, tag := range ruleSets.tags {
+		s.logger.Info("live apply: reloaded rule-set ", tag)
+	}
 	s.referenceManager.Reload(newOptions)
 	time.AfterFunc(liveRuleCloseDelay, func() {
-		for _, rule := range oldRouteRules {
-			_ = rule.Close()
+		for _, routeRule := range oldRouteRules {
+			_ = routeRule.Close()
 		}
-		for _, rule := range oldDNSRules {
-			_ = rule.Close()
+		for _, dnsRule := range oldDNSRules {
+			_ = dnsRule.Close()
 		}
 	})
 	if len(retiredOutbounds) > 0 {

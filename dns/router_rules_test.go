@@ -36,14 +36,14 @@ func TestBuildRulesChecksServers(t *testing.T) {
 		var rule option.DNSRule
 		require.NoError(t, json.UnmarshalContext(context.Background(), []byte(test.content), &rule), test.content)
 		rules := []option.DNSRule{rule}
-		prepared, err := router.BuildRules(context.Background(), manager, rules)
+		prepared, err := router.BuildRules(context.Background(), manager, rules, nil)
 		if test.missing {
 			require.ErrorContains(t, err, "server not found: missing", test.content)
 		} else {
 			require.NoError(t, err, test.content)
 			prepared.Close()
 		}
-		prepared, err = router.BuildRules(context.Background(), nil, rules)
+		prepared, err = router.BuildRules(context.Background(), nil, rules, nil)
 		require.NoError(t, err, test.content)
 		require.Len(t, prepared.rules, 1)
 		prepared.Close()

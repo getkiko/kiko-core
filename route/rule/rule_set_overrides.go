@@ -14,13 +14,27 @@ import (
 	"go4.org/netipx"
 )
 
-// buildRuleSetRules applies the overrides to rules loaded from a rule set's
+// loadRuleSetContent is newRuleSetContent for the DNS rules in use, which
+// refuse content they cannot work with.
+func loadRuleSetContent(ctx context.Context, tag string, sourceRules []option.HeadlessRule, overrides *option.RuleSetOverrides) (*ruleSetContent, error) {
+	content, err := newRuleSetContent(ctx, sourceRules, overrides)
+	if err != nil {
+		return nil, err
+	}
+	err = validateRuleSetMetadataUpdate(ctx, tag, content.metadata)
+	if err != nil {
+		return nil, err
+	}
+	return content, nil
+}
+
+// newRuleSetContent applies the overrides to rules loaded from a rule set's
 // source and builds the matchers. Every load of the source content (inline
 // rules, local files, remote downloads and caches) goes through it.
-func buildRuleSetRules(ctx context.Context, tag string, sourceRules []option.HeadlessRule, overrides *option.RuleSetOverrides) ([]adapter.HeadlessRule, adapter.RuleSetMetadata, error) {
+func newRuleSetContent(ctx context.Context, sourceRules []option.HeadlessRule, overrides *option.RuleSetOverrides) (*ruleSetContent, error) {
 	headlessRules, err := ApplyRuleSetOverrides(sourceRules, overrides)
 	if err != nil {
-		return nil, adapter.RuleSetMetadata{}, err
+		return nil, err
 	}
 	addStart := len(headlessRules)
 	if overrides != nil {
@@ -31,17 +45,12 @@ func buildRuleSetRules(ctx context.Context, tag string, sourceRules []option.Hea
 		rules[i], err = NewHeadlessRule(ctx, ruleOptions)
 		if err != nil {
 			if i >= addStart {
-				return nil, adapter.RuleSetMetadata{}, E.Cause(err, "parse rule_set.overrides.add.[", i-addStart, "]")
+				return nil, E.Cause(err, "parse rule_set.overrides.add.[", i-addStart, "]")
 			}
-			return nil, adapter.RuleSetMetadata{}, E.Cause(err, "parse rule_set.rules.[", i, "]")
+			return nil, E.Cause(err, "parse rule_set.rules.[", i, "]")
 		}
 	}
-	metadata := buildRuleSetMetadata(headlessRules)
-	err = validateRuleSetMetadataUpdate(ctx, tag, metadata)
-	if err != nil {
-		return nil, adapter.RuleSetMetadata{}, err
-	}
-	return rules, metadata, nil
+	return &ruleSetContent{rules: rules, metadata: buildRuleSetMetadata(headlessRules)}, nil
 }
 
 // ApplyRuleSetOverrides returns the rules of a rule set source with the

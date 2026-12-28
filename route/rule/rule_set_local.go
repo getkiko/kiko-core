@@ -143,63 +143,64 @@ func (s *LocalRuleSet) readFile(recover bool) (option.PlainRuleSetCompat, error)
 // reloadRules loads source rules with the current overrides; callers hold
 // sourceAccess or own the rule set exclusively.
 func (s *LocalRuleSet) reloadRules(headlessRules []option.HeadlessRule) error {
-	rules, metadata, err := buildRuleSetRules(s.ctx, s.tag, headlessRules, s.overrides)
+	content, err := loadRuleSetContent(s.ctx, s.tag, headlessRules, s.overrides)
 	if err != nil {
 		return err
 	}
-	s.content.Store(&ruleSetContent{rules: rules, metadata: metadata})
+	s.content.Store(content)
+	s.notifyUpdate()
+	return nil
+}
+
+// notifyUpdate runs the update callbacks.
+func (s *LocalRuleSet) notifyUpdate() {
 	s.access.Lock()
 	callbacks := s.callbacks.Array()
 	s.access.Unlock()
 	for _, callback := range callbacks {
 		callback(s)
 	}
-	return nil
 }
 
-// ReloadInline replaces the rules and overrides of an inline rule set, as a
-// live apply changes them.
-func (s *LocalRuleSet) ReloadInline(rules []option.HeadlessRule, overrides *option.RuleSetOverrides) error {
-	if len(rules) == 0 {
-		return E.New("empty inline rule-set")
-	}
-	if !s.IsInline() {
-		return E.New("rule-set ", s.tag, " is not inline")
-	}
+// PrepareReload builds the content of a live apply: the inline rules of
+// options, or the file as it is now, with the overrides of options.
+func (s *LocalRuleSet) PrepareReload(options option.RuleSet) (*PreparedReload, error) {
 	s.sourceAccess.Lock()
-	defer s.sourceAccess.Unlock()
-	return s.withOverrides(overrides, func() error {
-		err := s.reloadRules(rules)
-		if err == nil {
-			s.inlineRules = rules
-		}
-		return err
-	})
-}
-
-// ReloadOverrides applies new overrides to the current source content, as
-// a live apply changes them.
-func (s *LocalRuleSet) ReloadOverrides(overrides *option.RuleSetOverrides) error {
-	s.sourceAccess.Lock()
-	defer s.sourceAccess.Unlock()
-	return s.withOverrides(overrides, func() error {
-		if s.IsInline() {
-			return s.reloadRules(s.inlineRules)
-		}
-		return s.reloadFile()
-	})
-}
-
-// withOverrides runs load with overrides in effect, restoring the previous
-// ones when it fails.
-func (s *LocalRuleSet) withOverrides(overrides *option.RuleSetOverrides, load func() error) error {
-	previous := s.overrides
-	s.overrides = overrides
-	err := load()
+	reload, err := s.prepareReload(options)
 	if err != nil {
-		s.overrides = previous
+		s.sourceAccess.Unlock()
+		return nil, err
 	}
-	return err
+	return reload, nil
+}
+
+func (s *LocalRuleSet) prepareReload(options option.RuleSet) (*PreparedReload, error) {
+	rules := options.InlineOptions.Rules
+	if !s.IsInline() {
+		ruleSet, err := s.readFile(false)
+		if err != nil {
+			return nil, err
+		}
+		rules = ruleSet.Options.Rules
+	} else if len(rules) == 0 {
+		return nil, E.New("empty inline rule-set")
+	}
+	content, err := newRuleSetContent(s.ctx, rules, options.Overrides)
+	if err != nil {
+		return nil, err
+	}
+	return &PreparedReload{
+		content: content,
+		commit: func() {
+			if s.IsInline() {
+				s.inlineRules = rules
+			}
+			s.overrides = options.Overrides
+			s.content.Store(content)
+		},
+		notify:  s.notifyUpdate,
+		release: s.sourceAccess.Unlock,
+	}, nil
 }
 
 // Update reads the rule set file again.

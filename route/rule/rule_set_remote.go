@@ -57,7 +57,11 @@ type RemoteRuleSet struct {
 	// overrides, lastEtag and lastUpdated.
 	updateAccess chan struct{}
 	overrides    *option.RuleSetOverrides
-	lastError    atomic.Pointer[string]
+	// sourceHash is the SHA-256 of the source content in use. A download
+	// sets it once the cache file has the content: until then PrepareReload
+	// finds the content before it and waits.
+	sourceHash atomic.Pointer[[sha256.Size]byte]
+	lastError  atomic.Pointer[string]
 }
 
 var (
@@ -169,6 +173,7 @@ func (s *RemoteRuleSet) StartContext(ctx context.Context, startContext *adapter.
 				if err != nil {
 					s.logger.Warn(E.Cause(err, "restore cached rule-set, will refetch"))
 				} else {
+					s.setSource(savedSet.Content)
 					s.setLastUpdated(savedSet.LastUpdated)
 					s.lastEtag = savedSet.LastEtag
 				}
@@ -185,6 +190,7 @@ func (s *RemoteRuleSet) StartContext(ctx context.Context, startContext *adapter.
 		if err != nil {
 			s.logger.Warn(E.Cause(err, "load initial rule-set from ", s.initialPath))
 		} else {
+			s.setSource(content)
 			loadedFromInitialPath = true
 		}
 	}
@@ -256,38 +262,57 @@ func (s *RemoteRuleSet) decodeContent(content []byte, recover bool) (option.Plai
 }
 
 // loadBytes loads downloaded or cached content with the current overrides;
-// callers hold updateAccess.
+// callers hold updateAccess and call setSource after it.
 func (s *RemoteRuleSet) loadBytes(content []byte) error {
 	ruleSet, err := s.decodeContent(content, false)
 	if err != nil {
 		return err
 	}
-	rules, metadata, err := buildRuleSetRules(s.ctx, s.tag, ruleSet.Options.Rules, s.overrides)
+	loaded, err := loadRuleSetContent(s.ctx, s.tag, ruleSet.Options.Rules, s.overrides)
 	if err != nil {
 		return err
 	}
-	s.content.Store(&ruleSetContent{rules: rules, metadata: metadata})
+	s.content.Store(loaded)
+	s.notifyUpdate()
+	return nil
+}
+
+// notifyUpdate runs the update callbacks.
+func (s *RemoteRuleSet) notifyUpdate() {
 	s.access.Lock()
 	callbacks := s.callbacks.Array()
 	s.access.Unlock()
 	for _, callback := range callbacks {
 		callback(s)
 	}
-	return nil
 }
 
-// savedContent is the content the rule set last loaded, from the cache
-// file or the initial path; nil when neither holds it.
+// setSource records the source content that loadBytes put in use.
+func (s *RemoteRuleSet) setSource(content []byte) {
+	sourceHash := sha256.Sum256(content)
+	s.sourceHash.Store(&sourceHash)
+}
+
+// isSource reports whether content is the source content in use.
+func (s *RemoteRuleSet) isSource(content []byte) bool {
+	sourceHash := s.sourceHash.Load()
+	return sourceHash != nil && sha256.Sum256(content) == *sourceHash
+}
+
+// savedContent is the source content in use, read from the cache file or
+// the initial path. It is nil when neither holds it: a download without a
+// cache file, or one the cache file failed to save, is newer than what they
+// hold.
 func (s *RemoteRuleSet) savedContent() []byte {
 	if s.cacheFile != nil {
 		savedSet := s.cacheFile.LoadRuleSet(s.tag)
-		if savedSet != nil && len(savedSet.Content) > 0 && (len(savedSet.URLHash) == 0 || bytes.Equal(savedSet.URLHash, s.urlHash[:])) {
+		if savedSet != nil && s.isSource(savedSet.Content) {
 			return savedSet.Content
 		}
 	}
 	if s.initialPath != "" {
 		content, err := filemanager.ReadFile(s.ctx, s.initialPath)
-		if err == nil {
+		if err == nil && s.isSource(content) {
 			return content
 		}
 	}
@@ -358,34 +383,52 @@ func (s *RemoteRuleSet) Update(ctx context.Context) error {
 	return err
 }
 
-// HasSavedContent reports whether overrides can apply without a download.
-// It reads the cache file and the initial path only, so it needs no lock.
-func (s *RemoteRuleSet) HasSavedContent() bool {
-	return s.savedContent() != nil
+// PrepareReload builds the content of a live apply: the saved content with
+// the overrides of options. Without saved content it fails with
+// ErrRuleSetNoContent, as it would take a download.
+func (s *RemoteRuleSet) PrepareReload(options option.RuleSet) (*PreparedReload, error) {
+	if !s.tryLock() {
+		// A running download may take longer than the wait for it.
+		if s.savedContent() == nil {
+			return nil, ErrRuleSetNoContent
+		}
+		ctx, cancel := context.WithTimeout(s.ctx, remoteRuleSetReloadWait)
+		defer cancel()
+		err := s.lock(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
+	reload, err := s.prepareReload(options)
+	if err != nil {
+		s.unlock()
+		return nil, err
+	}
+	return reload, nil
 }
 
-// ReloadOverrides applies new overrides to the saved content, as a live
-// apply changes them. Without saved content it fails; the live apply asks
-// for a restart instead (HasSavedContent).
-func (s *RemoteRuleSet) ReloadOverrides(overrides *option.RuleSetOverrides) error {
-	ctx, cancel := context.WithTimeout(s.ctx, remoteRuleSetReloadWait)
-	defer cancel()
-	err := s.lock(ctx)
+func (s *RemoteRuleSet) prepareReload(options option.RuleSet) (*PreparedReload, error) {
+	saved := s.savedContent()
+	if saved == nil {
+		return nil, ErrRuleSetNoContent
+	}
+	ruleSet, err := s.decodeContent(saved, false)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer s.unlock()
-	content := s.savedContent()
-	if content == nil {
-		return E.New("rule-set ", s.tag, " has no saved content")
-	}
-	previous := s.overrides
-	s.overrides = overrides
-	err = s.loadBytes(content)
+	content, err := newRuleSetContent(s.ctx, ruleSet.Options.Rules, options.Overrides)
 	if err != nil {
-		s.overrides = previous
+		return nil, err
 	}
-	return err
+	return &PreparedReload{
+		content: content,
+		commit: func() {
+			s.overrides = options.Overrides
+			s.content.Store(content)
+		},
+		notify:  s.notifyUpdate,
+		release: s.unlock,
+	}, nil
 }
 
 // SourceContent returns the saved content before the overrides apply.
@@ -426,7 +469,9 @@ func (s *RemoteRuleSet) fetch(ctx context.Context, isStart bool) error {
 		s.setLastUpdated(time.Now())
 		if s.cacheFile != nil {
 			savedRuleSet := s.cacheFile.LoadRuleSet(s.tag)
-			if savedRuleSet != nil {
+			// The cache file holds older content if it failed to save the
+			// last download.
+			if savedRuleSet != nil && s.isSource(savedRuleSet.Content) {
 				savedRuleSet.LastUpdated = s.lastUpdated
 				savedRuleSet.URLHash = s.urlHash[:]
 				err = s.cacheFile.SaveRuleSet(s.tag, savedRuleSet)
@@ -454,6 +499,7 @@ func (s *RemoteRuleSet) fetch(ctx context.Context, isStart bool) error {
 		s.lastEtag = eTagHeader
 	}
 	s.setLastUpdated(time.Now())
+	sourceHash := sha256.Sum256(content)
 	if s.cacheFile != nil {
 		err = s.cacheFile.SaveRuleSet(s.tag, &adapter.SavedBinary{
 			LastUpdated: s.lastUpdated,
@@ -465,6 +511,7 @@ func (s *RemoteRuleSet) fetch(ctx context.Context, isStart bool) error {
 			s.logger.Error("save rule-set cache: ", err)
 		}
 	}
+	s.sourceHash.Store(&sourceHash)
 	s.logger.Info("updated rule-set ", s.tag)
 	return nil
 }

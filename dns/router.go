@@ -174,10 +174,10 @@ func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 }
 
 func (r *Router) buildRules(startRules bool) ([]adapter.DNSRule, bool, dnsRuleModeFlags, error) {
-	return r.buildRulesWith(r.ctx, r.transport, r.rawRules, startRules)
+	return r.buildRulesWith(r.ctx, r.transport, r.rawRules, nil, startRules)
 }
 
-func (r *Router) buildRulesWith(ctx context.Context, transportManager adapter.DNSTransportManager, rawRules []option.DNSRule, startRules bool) ([]adapter.DNSRule, bool, dnsRuleModeFlags, error) {
+func (r *Router) buildRulesWith(ctx context.Context, transportManager adapter.DNSTransportManager, rawRules []option.DNSRule, ruleSetMetadata map[string]adapter.RuleSetMetadata, startRules bool) ([]adapter.DNSRule, bool, dnsRuleModeFlags, error) {
 	for i, ruleOptions := range rawRules {
 		err := R.ValidateNoNestedDNSRuleActions(ruleOptions)
 		if err != nil {
@@ -185,13 +185,13 @@ func (r *Router) buildRulesWith(ctx context.Context, transportManager adapter.DN
 		}
 	}
 	router := service.FromContext[adapter.Router](ctx)
-	legacyDNSMode, modeFlags, err := resolveLegacyDNSMode(router, rawRules, nil)
+	legacyDNSMode, modeFlags, err := resolveLegacyDNSMode(router, rawRules, ruleSetMetadata)
 	if err != nil {
 		return nil, false, dnsRuleModeFlags{}, err
 	}
 	if !legacyDNSMode {
 		var validationWarnings []string
-		validationWarnings, err = validateLegacyDNSModeDisabledRules(router, rawRules, nil)
+		validationWarnings, err = validateLegacyDNSModeDisabledRules(router, rawRules, ruleSetMetadata)
 		if err != nil {
 			return nil, false, dnsRuleModeFlags{}, err
 		}
@@ -231,9 +231,10 @@ func (r *Router) buildRulesWith(ctx context.Context, transportManager adapter.DN
 
 // PreparedRules holds DNS rules built and started by BuildRules.
 type PreparedRules struct {
-	rawRules      []option.DNSRule
-	rules         []adapter.DNSRule
-	legacyDNSMode bool
+	rawRules        []option.DNSRule
+	ruleSetMetadata map[string]adapter.RuleSetMetadata
+	rules           []adapter.DNSRule
+	legacyDNSMode   bool
 }
 
 func (p *PreparedRules) Close() {
@@ -244,17 +245,35 @@ func (p *PreparedRules) Close() {
 
 // BuildRules creates and starts DNS rules with ctx and transportManager,
 // which may be staged views, without touching the active rules.
-func (r *Router) BuildRules(ctx context.Context, transportManager adapter.DNSTransportManager, rules []option.DNSRule) (*PreparedRules, error) {
+// ruleSetMetadata is the metadata of the rule sets that change together with
+// the rules, by tag.
+func (r *Router) BuildRules(ctx context.Context, transportManager adapter.DNSTransportManager, rules []option.DNSRule, ruleSetMetadata map[string]adapter.RuleSetMetadata) (*PreparedRules, error) {
 	rawRules := append([]option.DNSRule(nil), rules...)
-	newRules, legacyDNSMode, _, err := r.buildRulesWith(ctx, transportManager, rawRules, true)
+	newRules, legacyDNSMode, _, err := r.buildRulesWith(ctx, transportManager, rawRules, ruleSetMetadata, true)
 	if err != nil {
 		return nil, err
 	}
-	return &PreparedRules{rawRules: rawRules, rules: newRules, legacyDNSMode: legacyDNSMode}, nil
+	return &PreparedRules{rawRules: rawRules, ruleSetMetadata: ruleSetMetadata, rules: newRules, legacyDNSMode: legacyDNSMode}, nil
+}
+
+// Outdated reports whether a rule set has updated since BuildRules in a way
+// that the prepared rules do not suit.
+func (r *Router) Outdated(prepared *PreparedRules) bool {
+	router := service.FromContext[adapter.Router](r.ctx)
+	legacyDNSMode, _, err := resolveLegacyDNSMode(router, prepared.rawRules, prepared.ruleSetMetadata)
+	if err != nil || legacyDNSMode != prepared.legacyDNSMode {
+		return true
+	}
+	if !legacyDNSMode {
+		_, err = validateLegacyDNSModeDisabledRules(router, prepared.rawRules, prepared.ruleSetMetadata)
+	}
+	return err != nil
 }
 
 // SwapRules replaces the active rules and returns the previous ones, which the
 // caller closes independently since in-flight exchanges may still use them.
+// The caller also clears the cache, once all that goes with the rules is in
+// use: that takes a while with store_dns.
 func (r *Router) SwapRules(prepared *PreparedRules) ([]adapter.DNSRule, error) {
 	r.rulesAccess.Lock()
 	if r.closing || !r.started {
@@ -266,13 +285,12 @@ func (r *Router) SwapRules(prepared *PreparedRules) ([]adapter.DNSRule, error) {
 	r.rules = prepared.rules
 	r.legacyDNSMode = prepared.legacyDNSMode
 	r.rulesAccess.Unlock()
-	r.ClearCache()
 	return oldRules, nil
 }
 
 // UpdateRules builds, starts and swaps DNS rules, closing the previous rules.
 func (r *Router) UpdateRules(rules []option.DNSRule) error {
-	prepared, err := r.BuildRules(r.ctx, r.transport, rules)
+	prepared, err := r.BuildRules(r.ctx, r.transport, rules, nil)
 	if err != nil {
 		return err
 	}
@@ -281,6 +299,7 @@ func (r *Router) UpdateRules(rules []option.DNSRule) error {
 		prepared.Close()
 		return err
 	}
+	r.ClearCache()
 	closeRules(oldRules)
 	return nil
 }
