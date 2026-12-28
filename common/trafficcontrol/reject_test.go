@@ -12,7 +12,7 @@ import (
 // Refusals of one source address, destination and rule count on one
 // closed record; another destination gets its own.
 func TestRejectedConnectionMerges(t *testing.T) {
-	m := NewManager(nil)
+	m := NewManager()
 	metadata := adapter.InboundContext{
 		Network:     N.NetworkTCP,
 		Source:      M.ParseSocksaddr("192.168.1.2:50000"),

@@ -409,10 +409,16 @@ again(null);`, 0)
 
 func TestHTTPClientDoneInCallbackCancelsRest(t *testing.T) {
 	base := runtime.NumGoroutine()
+	// A request canceled before it is sent never reaches the client: the
+	// fast one answers once both slow ones have.
+	var slow sync.WaitGroup
+	slow.Add(2)
 	f := &fakeHTTP{handler: func(ctx context.Context, req *HTTPRequest) (*HTTPResponse, error) {
 		if strings.HasSuffix(req.URL, "/slow") {
+			slow.Done()
 			return block(ctx, req)
 		}
+		slow.Wait()
 		return &HTTPResponse{Status: 200}, nil
 	}}
 	m := httpManager(t, f)
