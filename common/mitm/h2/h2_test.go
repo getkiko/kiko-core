@@ -360,11 +360,12 @@ func TestClientCancelMidResponse(t *testing.T) {
 }
 
 func TestClientCancelMidUpload(t *testing.T) {
-	readErr := make(chan error, 1)
+	reached, readErr := make(chan struct{}), make(chan error, 1)
 	_, e := httpProxy(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/warm" {
 			return
 		}
+		close(reached)
 		_, err := io.Copy(io.Discard, r.Body)
 		readErr <- err
 	}), nil)
@@ -389,6 +390,12 @@ func TestClientCancelMidUpload(t *testing.T) {
 		done <- err
 	}()
 	pw.Write(bytes.Repeat([]byte("u"), 100000))
+	// A request canceled before it reaches the origin leaves nothing to reset.
+	select {
+	case <-reached:
+	case <-time.After(10 * time.Second):
+		t.Fatal("origin did not see the request")
+	}
 	cancel()
 	pw.CloseWithError(context.Canceled)
 	select {
