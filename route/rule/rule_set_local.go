@@ -194,6 +194,8 @@ func (s *LocalRuleSet) prepareReload(options option.RuleSet) (*PreparedReload, e
 		commit: func() {
 			if s.IsInline() {
 				s.inlineRules = rules
+			} else {
+				s.setLastError(nil)
 			}
 			s.overrides = options.Overrides
 			s.content.Store(content)
@@ -222,6 +224,12 @@ func (s *LocalRuleSet) LastError() string {
 		return *value
 	}
 	return ""
+}
+
+// FileNotInUse reports whether the file changed to content that is not in
+// use, as it could not be read or the DNS rules refused it.
+func (s *LocalRuleSet) FileNotInUse() bool {
+	return s.lastError.Load() != nil
 }
 
 func (s *LocalRuleSet) setLastError(err error) {

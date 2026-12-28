@@ -82,6 +82,26 @@ func NeedFindProcess(options option.RouteOptions, dnsOptions option.DNSOptions) 
 	return hasRule(options.Rules, isProcessRule) || hasDNSRule(dnsOptions.Rules, isProcessDNSRule) || options.FindProcess
 }
 
+// NeedWIFIState reports whether the rules of options, those of the rule sets
+// aside, require the Wi-Fi state.
+func NeedWIFIState(options option.RouteOptions, dnsOptions option.DNSOptions) bool {
+	return hasRule(options.Rules, isWIFIRule) || hasDNSRule(dnsOptions.Rules, isWIFIDNSRule)
+}
+
+// UsedRuleSets are the tags of the rule sets that the rules of options use.
+func UsedRuleSets(options option.RouteOptions, dnsOptions option.DNSOptions) []string {
+	var tags []string
+	hasRule(options.Rules, func(rule option.DefaultRule) bool {
+		tags = append(tags, rule.RuleSet...)
+		return false
+	})
+	hasDNSRule(dnsOptions.Rules, func(rule option.DefaultDNSRule) bool {
+		tags = append(tags, rule.RuleSet...)
+		return false
+	})
+	return tags
+}
+
 // NeedFindNeighbor reports whether options require a neighbor resolver.
 func NeedFindNeighbor(options option.RouteOptions, dnsOptions option.DNSOptions) bool {
 	return hasRule(options.Rules, isNeighborRule) || hasDNSRule(dnsOptions.Rules, isNeighborDNSRule) || hasLocalNeighborDNSServer(dnsOptions.Servers) || options.FindNeighbor

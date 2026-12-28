@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 
@@ -110,20 +111,29 @@ type routeSetBox struct {
 	device *fakeTun
 	file   string
 	box    *box.Box
+	// tunOptions are more options of the TUN inbound.
+	tunOptions string
 }
 
-func newRouteSetBox(t *testing.T) *routeSetBox {
+func (b *routeSetBox) config(include, exclude string) []byte {
+	return []byte(strings.Replace(routeSetConfig(include, exclude, b.file), `"auto_route": true,`, `"auto_route": true,`+b.tunOptions, 1))
+}
+
+func newRouteSetBox(t *testing.T) *routeSetBox { return newRouteSetBoxWith(t, "") }
+
+// newRouteSetBoxWith is newRouteSetBox with more options of the TUN inbound.
+func newRouteSetBoxWith(t *testing.T, tunOptions string) *routeSetBox {
 	if runtime.GOOS == "windows" {
 		t.Skip("the system stack adds a firewall rule")
 	}
-	b := &routeSetBox{t: t, device: &fakeTun{closed: make(chan struct{})}, file: filepath.Join(t.TempDir(), "file.json")}
+	b := &routeSetBox{t: t, tunOptions: tunOptions, device: &fakeTun{closed: make(chan struct{})}, file: filepath.Join(t.TempDir(), "file.json")}
 	t.Cleanup(boxTun.SetNewTun(func(options tun.Options) (tun.Tun, error) {
 		b.device.routes = append(b.device.routes, options)
 		return b.device, nil
 	}))
 	b.writeFile("198.18.1.0/24")
 	b.ctx = include.Context(context.Background())
-	options, err := json.UnmarshalExtendedContext[option.Options](b.ctx, []byte(routeSetConfig(`"198.18.0.0/24"`, `"198.18.0.9/32"`, b.file)))
+	options, err := json.UnmarshalExtendedContext[option.Options](b.ctx, b.config(`"198.18.0.0/24"`, `"198.18.0.9/32"`))
 	require.NoError(t, err)
 	b.box, err = box.New(box.Options{Context: b.ctx, Options: options})
 	require.NoError(t, err)
@@ -150,7 +160,7 @@ func (b *routeSetBox) updateFile(prefix string) {
 }
 
 func (b *routeSetBox) tryApply(include, exclude string) adapter.LiveConfigResult {
-	result, err := service.FromContext[adapter.LiveConfigApplier](b.ctx).ApplyLiveConfig(context.Background(), []byte(routeSetConfig(include, exclude, b.file)), 1)
+	result, err := service.FromContext[adapter.LiveConfigApplier](b.ctx).ApplyLiveConfig(context.Background(), b.config(include, exclude), 1)
 	require.NoError(b.t, err)
 	return result
 }

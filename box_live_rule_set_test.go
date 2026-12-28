@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 
 	box "github.com/sagernet/sing-box"
@@ -394,4 +395,196 @@ func TestLiveApplyInboundsBeforeRuleSetCallbacks(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, result.Applied, result.Reason)
 	require.Equal(t, 1, calls)
+}
+
+// A file that the DNS rules refused is read again once a live apply has
+// brought rules that take it, and one they still refuse changes nothing.
+func TestLiveApplyReadsRefusedRuleSetFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "file.json")
+	write := func(rule string) {
+		require.NoError(t, os.WriteFile(path, []byte(`{"version": 3, "rules": [`+rule+`]}`), 0o644))
+	}
+	config := func(dnsRules, routeRule string) string {
+		return `{
+  "log": {"disabled": true},
+  "dns": {"servers": [{"type": "local", "tag": "l"}], "rules": [` + dnsRules + `]},
+  "outbounds": [{"type": "direct", "tag": "d1"}],
+  "route": {
+    "rule_set": [{"type": "local", "tag": "file", "format": "source", "path": ` + strconv.Quote(path) + `}],
+    "rules": [{"domain": ["` + routeRule + `"], "outbound": "d1"}],
+    "final": "d1"
+  }
+}`
+	}
+	const (
+		useSet = `{"rule_set": ["file"], "server": "l"}`
+		// With a query type, rules cannot filter by the answer's addresses.
+		refusing = `{"query_type": ["AAAA"], "server": "l"}, ` + useSet
+	)
+	write(`{"domain": ["a.test"]}`)
+	ctx, _ := startLiveBox(t, config(refusing, "one.test"))
+	ruleSet, loaded := service.FromContext[adapter.Router](ctx).RuleSet("file")
+	require.True(t, loaded)
+	updatable := ruleSet.(interface {
+		Update(ctx context.Context) error
+		LastError() string
+	})
+	write(`{"ip_cidr": ["192.0.2.0/24"]}`)
+	require.Error(t, updatable.Update(context.Background()))
+	require.False(t, ruleSet.Metadata().ContainsIPCIDRRule)
+
+	result, err := applyLive(t, ctx, config(refusing, "two.test"))
+	require.NoError(t, err)
+	require.True(t, result.Applied, result.Reason)
+	require.False(t, ruleSet.Metadata().ContainsIPCIDRRule)
+	require.NotEmpty(t, updatable.LastError())
+
+	result, err = applyLive(t, ctx, config(useSet, "two.test"))
+	require.NoError(t, err)
+	require.True(t, result.Applied, result.Reason)
+	require.True(t, ruleSet.Metadata().ContainsIPCIDRRule)
+	require.Empty(t, updatable.LastError())
+
+	// A file that cannot be read holds up no live apply.
+	write(`{`)
+	require.Error(t, updatable.Update(context.Background()))
+	result, err = applyLive(t, ctx, config(useSet, "three.test"))
+	require.NoError(t, err)
+	require.True(t, result.Applied, result.Reason)
+	require.True(t, ruleSet.Metadata().ContainsIPCIDRRule)
+	require.NotEmpty(t, updatable.LastError())
+}
+
+// refusedFiles is an instance with two rule set files, "a" and "b", whose
+// DNS rules (dnsRules of its config) refuse addresses in both.
+type refusedFiles struct {
+	t   *testing.T
+	dir string
+	ctx context.Context
+}
+
+const (
+	useFileA = `{"rule_set": ["a"], "server": "l"}`
+	useFileB = `{"rule_set": ["b"], "server": "l"}`
+	// With a query type, rules cannot filter by the answer's addresses.
+	queryTypeRule = `{"query_type": ["AAAA"], "server": "l"}`
+)
+
+func newRefusedFiles(t *testing.T) *refusedFiles {
+	f := &refusedFiles{t: t, dir: t.TempDir()}
+	f.write("a", `{"domain": ["a.test"]}`)
+	f.write("b", `{"domain": ["b.test"]}`)
+	f.ctx, _ = startLiveBox(t, f.config(queryTypeRule, useFileA, useFileB))
+	return f
+}
+
+func (f *refusedFiles) path(tag string) string { return filepath.Join(f.dir, tag+".json") }
+
+func (f *refusedFiles) write(tag, rule string) {
+	require.NoError(f.t, os.WriteFile(f.path(tag), []byte(`{"version": 3, "rules": [`+rule+`]}`), 0o644))
+}
+
+func (f *refusedFiles) config(dnsRules ...string) string {
+	return `{
+  "log": {"disabled": true},
+  "dns": {"servers": [{"type": "local", "tag": "l"}], "rules": [` + strings.Join(dnsRules, ",") + `]},
+  "outbounds": [{"type": "direct", "tag": "d1"}],
+  "route": {
+    "rule_set": [
+      {"type": "local", "tag": "a", "format": "source", "path": ` + strconv.Quote(f.path("a")) + `},
+      {"type": "local", "tag": "b", "format": "source", "path": ` + strconv.Quote(f.path("b")) + `}
+    ],
+    "final": "d1"
+  }
+}`
+}
+
+func (f *refusedFiles) update(tag, rule string) error {
+	f.write(tag, rule)
+	ruleSet, _ := service.FromContext[adapter.Router](f.ctx).RuleSet(tag)
+	return ruleSet.(interface {
+		Update(ctx context.Context) error
+	}).Update(context.Background())
+}
+
+func (f *refusedFiles) apply(dnsRules ...string) {
+	f.t.Helper()
+	result, err := applyLive(f.t, f.ctx, f.config(dnsRules...))
+	require.NoError(f.t, err)
+	require.True(f.t, result.Applied, result.Reason)
+}
+
+// requireUsed checks whether the addresses of the file of tag are in use.
+func (f *refusedFiles) requireUsed(tag string, used bool) {
+	f.t.Helper()
+	ruleSet, _ := service.FromContext[adapter.Router](f.ctx).RuleSet(tag)
+	require.Equal(f.t, used, ruleSet.Metadata().ContainsIPCIDRRule, "addresses of %s", tag)
+	require.Equal(f.t, used, ruleSet.(interface{ LastError() string }).LastError() == "", "error of %s", tag)
+}
+
+// A refused file that the new rules take is in use although they refuse
+// another one, whichever comes first.
+func TestLiveApplyRefusedRuleSetFilesApart(t *testing.T) {
+	const addresses = `{"ip_cidr": ["192.0.2.0/24"]}`
+	for taken, other := range map[string]string{"a": "b", "b": "a"} {
+		t.Run(taken, func(t *testing.T) {
+			f := newRefusedFiles(t)
+			require.Error(t, f.update("a", addresses))
+			require.Error(t, f.update("b", addresses))
+			use := map[string]string{"a": useFileA, "b": useFileB}
+			f.apply(queryTypeRule, use[other])
+			f.requireUsed(taken, true)
+			f.requireUsed(other, false)
+			f.apply(use[other])
+			f.requireUsed(other, true)
+		})
+	}
+}
+
+// A rule set that updates during a live apply decides again which refused
+// files the new rules take.
+func TestLiveApplyRefusedRuleSetFileWithUpdateMeanwhile(t *testing.T) {
+	f := newRefusedFiles(t)
+	require.Error(t, f.update("a", `{"ip_cidr": ["192.0.2.0/24"]}`))
+	var calls int
+	defer box.SetLiveInboundsStartedHook(func() {
+		calls++
+		require.NoError(t, f.update("b", `{"query_type": ["AAAA"]}`))
+	})()
+	f.apply(useFileA, useFileB)
+	require.Equal(t, 1, calls)
+	f.requireUsed("a", false)
+	// The live apply holds no rule set after it.
+	require.NoError(t, f.update("a", `{"domain": ["a2.test"]}`))
+}
+
+// Refused files that the new rules take only together, or one only after
+// another, are in use.
+func TestLiveApplyRefusedRuleSetFilesTogether(t *testing.T) {
+	const addresses, queryType = `{"ip_cidr": ["192.0.2.0/24"]}`, `{"domain": ["a.test"], "query_type": ["AAAA"]}`
+	requireQueryTypes := func(t *testing.T, f *refusedFiles) {
+		for _, tag := range []string{"a", "b"} {
+			ruleSet, _ := service.FromContext[adapter.Router](f.ctx).RuleSet(tag)
+			require.True(t, ruleSet.Metadata().ContainsDNSQueryTypeRule, tag)
+		}
+	}
+	t.Run("only together", func(t *testing.T) {
+		f := newRefusedFiles(t)
+		f.write("a", addresses)
+		f.write("b", addresses)
+		f.ctx, _ = startLiveBox(t, f.config(useFileA, useFileB))
+		require.Error(t, f.update("a", queryType))
+		require.Error(t, f.update("b", queryType))
+		f.apply(useFileA, useFileB, queryTypeRule)
+		requireQueryTypes(t, f)
+	})
+	t.Run("one after the other", func(t *testing.T) {
+		f := newRefusedFiles(t)
+		f.write("b", addresses)
+		f.ctx, _ = startLiveBox(t, f.config(useFileA, useFileB))
+		require.Error(t, f.update("a", queryType))
+		require.Error(t, f.update("b", queryType))
+		f.apply(useFileA, useFileB)
+		requireQueryTypes(t, f)
+	})
 }

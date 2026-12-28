@@ -44,6 +44,10 @@ var (
 	// liveRulesCommittedHook runs in tests once the new rules are in use and
 	// before the callbacks of the rule sets run.
 	liveRulesCommittedHook func()
+	// liveWIFIMonitor is whether the core can watch the Wi-Fi state on this
+	// system (settings.NewWIFIMonitor). Elsewhere a restart would not make
+	// Wi-Fi rules work either.
+	liveWIFIMonitor = C.IsLinux || C.IsWindows
 )
 
 // LiveSnapshot returns the configuration applied by the last successful live
@@ -170,7 +174,26 @@ func (s *Box) liveRestartReason(oldOptions, newOptions option.Options) (string, 
 	if route.NeedFindNeighbor(newRoute, newDNS) && !s.router.NeedFindNeighbor() {
 		return "new rules need neighbor device resolution, restart required", nil
 	}
-	return "", nil
+	return s.wifiRestartReason(route.NeedWIFIState(newRoute, newDNS) || s.newWIFIRuleSet(oldRoute, oldDNS, newRoute, newDNS)), nil
+}
+
+// newWIFIRuleSet reports whether the new rules use a rule set with Wi-Fi rules
+// that the old ones did not: it may have got them since the start.
+func (s *Box) newWIFIRuleSet(oldRoute option.RouteOptions, oldDNS option.DNSOptions, newRoute option.RouteOptions, newDNS option.DNSOptions) bool {
+	usedBefore := route.UsedRuleSets(oldRoute, oldDNS)
+	return slices.ContainsFunc(route.UsedRuleSets(newRoute, newDNS), func(tag string) bool {
+		ruleSet, loaded := s.router.RuleSet(tag)
+		return loaded && !slices.Contains(usedBefore, tag) && ruleSet.Metadata().ContainsWIFIRule
+	})
+}
+
+// wifiRestartReason asks for a restart when new rules or rule set content
+// match the Wi-Fi state (needed) and nothing watches it yet.
+func (s *Box) wifiRestartReason(needed bool) string {
+	if !needed || !liveWIFIMonitor || s.network.NeedWIFIState() {
+		return ""
+	}
+	return "new rules need the Wi-Fi state, restart required"
 }
 
 func (s *Box) optionsEqual(oldValue, newValue any) (bool, error) {
@@ -236,25 +259,77 @@ type liveFixedRoutes interface {
 	FixedRouteRuleSets() []string
 }
 
+// liveRuleSetFile is a rule set that may have a file whose content is not in
+// use.
+type liveRuleSetFile interface {
+	liveRuleSet
+	FileNotInUse() bool
+}
+
+// liveRuleSetReload is a rule set with its new content.
+type liveRuleSetReload struct {
+	tag string
+	*rule.PreparedReload
+}
+
 // liveRuleSetReloads are the rule sets a live apply changes. They hold off
 // other updates of those rule sets until close.
 type liveRuleSetReloads struct {
-	tags    []string
-	reloads []*rule.PreparedReload
+	reloads []liveRuleSetReload
+	// files are rule set files whose content is not in use, as the DNS rules
+	// in use refused it. taken are those the new DNS rules take (takeFiles):
+	// the live apply does without the others.
+	files []liveRuleSetReload
+	taken []liveRuleSetReload
+}
+
+// used are the reloads that go with the live apply.
+func (r *liveRuleSetReloads) used() []liveRuleSetReload {
+	return slices.Concat(r.reloads, r.taken)
+}
+
+// takeFiles decides which files go with the live apply: accepted is whether
+// the new DNS rules take the metadata of the reloads used so far. The last
+// time it is true, these are the ones taken.
+func (r *liveRuleSetReloads) takeFiles(accepted func() bool) {
+	r.taken = r.files
+	if len(r.files) == 0 || accepted() {
+		return
+	}
+	r.taken = nil
+	if len(r.files) == 1 {
+		return
+	}
+	rest := r.files
+	for len(rest) > 0 {
+		var refused []liveRuleSetReload
+		for _, file := range rest {
+			r.taken = append(r.taken, file)
+			if !accepted() {
+				r.taken = r.taken[:len(r.taken)-1]
+				refused = append(refused, file)
+			}
+		}
+		if len(refused) == len(rest) {
+			return
+		}
+		// One file may depend on another one taken after it.
+		rest = refused
+	}
 }
 
 // metadata is what the DNS rules of the live apply are built for.
 func (r *liveRuleSetReloads) metadata() map[string]adapter.RuleSetMetadata {
-	metadata := make(map[string]adapter.RuleSetMetadata, len(r.tags))
-	for i, tag := range r.tags {
-		metadata[tag] = r.reloads[i].Metadata()
+	metadata := make(map[string]adapter.RuleSetMetadata)
+	for _, reload := range r.used() {
+		metadata[reload.tag] = reload.Metadata()
 	}
 	return metadata
 }
 
 // commit puts the changes in use, without the callbacks of the rule sets.
 func (r *liveRuleSetReloads) commit() {
-	for _, reload := range r.reloads {
+	for _, reload := range r.used() {
 		reload.Commit()
 	}
 }
@@ -262,7 +337,7 @@ func (r *liveRuleSetReloads) commit() {
 // close runs the callbacks of the changes that were committed, which may
 // take a while, and drops them otherwise.
 func (r *liveRuleSetReloads) close() {
-	for _, reload := range r.reloads {
+	for _, reload := range slices.Concat(r.reloads, r.files) {
 		reload.Close()
 	}
 }
@@ -291,10 +366,11 @@ func (s *Box) ruleSetChanges(oldSets, newSets []option.RuleSet) ([]bool, error) 
 }
 
 // prepareRuleSets builds the inline rules and the overrides of newSets that
-// changed. liveRestartReason has made sure both lists hold the same rule
-// sets in the same order. The reason asks for a restart when a remote rule
-// set would need a download for its new overrides, or a TUN cannot change the
-// routes it took from a rule set.
+// changed, and the files whose content is not in use. liveRestartReason has
+// made sure both lists hold the same rule sets in the same order. The reason
+// asks for a restart when a remote rule set would need a download for its new
+// overrides, a TUN cannot change the routes it took from a rule set, or a rule
+// set now needs the Wi-Fi state.
 func (s *Box) prepareRuleSets(oldSets, newSets []option.RuleSet) (reloads *liveRuleSetReloads, reason string, err error) {
 	changes, err := s.ruleSetChanges(oldSets, newSets)
 	if err != nil {
@@ -335,11 +411,34 @@ func (s *Box) prepareRuleSets(oldSets, newSets []option.RuleSet) (reloads *liveR
 			if err != nil {
 				return reloads, "", E.Cause(err, "reload rule-set ", tag)
 			}
-			reloads.tags = append(reloads.tags, tag)
-			reloads.reloads = append(reloads.reloads, reload)
+			reloads.reloads = append(reloads.reloads, liveRuleSetReload{tag, reload})
+			reason = s.wifiRestartReason(reload.Metadata().ContainsWIFIRule)
+			if reason != "" {
+				return reloads, reason, nil
+			}
 			if fixedRoutes[tag] && !sameAddresses(current.ExtractIPSet(), reload.ExtractIPSet()) {
 				return reloads, "TUN changed, restart required", nil
 			}
+		}
+	}
+	// As with any update of a file, what cannot follow it does not ask for a
+	// restart.
+	for i, ruleSet := range newSets {
+		if changes[i] {
+			continue
+		}
+		for _, tag := range ruleSet.Tag {
+			current, _ := s.router.RuleSet(tag)
+			file, isFile := current.(liveRuleSetFile)
+			if !isFile || !file.FileNotInUse() {
+				continue
+			}
+			reload, err := file.PrepareReload(ruleSet)
+			if err != nil {
+				s.logger.Debug(E.Cause(err, "live apply: read rule-set ", tag, " again"))
+				continue
+			}
+			reloads.files = append(reloads.files, liveRuleSetReload{tag, reload})
 		}
 	}
 	return reloads, "", nil
@@ -780,7 +879,25 @@ func (s *Box) applyLive(oldOptions, newOptions option.Options, ruleSets *liveRul
 	if err != nil {
 		return err
 	}
-	dnsRules, err = s.dnsRouter.BuildRules(stagingCtx, transportStaging.View(), newDNS.Rules, ruleSets.metadata())
+	buildDNSRules := func() error {
+		dnsRules.Close()
+		dnsRules = nil
+		build := func() error {
+			rules, err := s.dnsRouter.BuildRules(stagingCtx, transportStaging.View(), newDNS.Rules, ruleSets.metadata())
+			if err != nil {
+				return err
+			}
+			dnsRules.Close()
+			dnsRules = rules
+			return nil
+		}
+		ruleSets.takeFiles(func() bool { return build() == nil })
+		if dnsRules != nil {
+			return nil
+		}
+		return build()
+	}
+	err = buildDNSRules()
 	if err != nil {
 		return err
 	}
@@ -815,8 +932,7 @@ func (s *Box) applyLive(oldOptions, newOptions option.Options, ruleSets *liveRul
 		liveInboundsStartedHook()
 	}
 	if s.dnsRouter.Outdated(dnsRules) {
-		dnsRules.Close()
-		dnsRules, err = s.dnsRouter.BuildRules(stagingCtx, transportStaging.View(), newDNS.Rules, ruleSets.metadata())
+		err = buildDNSRules()
 		if err != nil {
 			return err
 		}
@@ -845,8 +961,8 @@ func (s *Box) applyLive(oldOptions, newOptions option.Options, ruleSets *liveRul
 	if len(inboundChanges.removed) > 0 || len(inboundChanges.created) > 0 {
 		s.logger.Info("live apply: closed ", len(inboundChanges.removed), " and started ", len(inboundChanges.created), " inbound(s)")
 	}
-	for _, tag := range ruleSets.tags {
-		s.logger.Info("live apply: reloaded rule-set ", tag)
+	for _, reload := range ruleSets.used() {
+		s.logger.Info("live apply: reloaded rule-set ", reload.tag)
 	}
 	s.referenceManager.Reload(newOptions)
 	time.AfterFunc(liveRuleCloseDelay, func() {

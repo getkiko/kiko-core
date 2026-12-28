@@ -36,3 +36,13 @@ func SetLiveRulesCommittedHook(hook func()) func() {
 		liveRulesCommittedHook = nil
 	}
 }
+
+// SetLiveWIFIMonitor sets whether the core can watch the Wi-Fi state here,
+// and returns a function that restores it.
+func SetLiveWIFIMonitor(value bool) func() {
+	previous := liveWIFIMonitor
+	liveWIFIMonitor = value
+	return func() {
+		liveWIFIMonitor = previous
+	}
+}

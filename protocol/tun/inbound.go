@@ -38,6 +38,13 @@ var newTun = func(options tun.Options) (tun.Tun, error) { return tun.New(options
 // own addresses too, and leaves it without any when one cannot be deleted.
 var canUpdateRoutes = C.IsLinux || C.IsDarwin
 
+// canAutoRedirect is whether auto_redirect works on this system, and
+// newAutoRedirect creates its firewall; tests replace them.
+var (
+	canAutoRedirect = C.IsLinux
+	newAutoRedirect = tun.NewAutoRedirect
+)
+
 func RegisterInbound(registry *inbound.Registry) {
 	inbound.Register[option.TunInboundOptions](registry, C.TypeTun, NewInbound)
 }
@@ -71,6 +78,9 @@ type Inbound struct {
 	// routeAccess guards the options the interface routes by (routeOptions),
 	// whether it may set routes (routeActive), from its start to its closing,
 	// and whether its routes are unknown as setting them failed (routeBroken).
+	// With auto_redirect it guards the addresses the firewall reads
+	// (routeAddressSet, routeExcludeAddressSet), and routeActive is whether
+	// the firewall runs.
 	routeAccess  sync.Mutex
 	routeActive  bool
 	routeBroken  bool
@@ -280,7 +290,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		if !options.AutoRoute {
 			return nil, E.New("`auto_route` is required by `auto_redirect`")
 		}
-		if !C.IsLinux {
+		if !canAutoRedirect {
 			return nil, E.New("`auto_redirect` is only supported on Linux")
 		}
 		disableNFTables, parseErr := strconv.ParseBool(os.Getenv("DISABLE_NFTABLES"))
@@ -387,7 +397,7 @@ func (t *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		}
 		var err error
 		if t.enableAutoRedirect {
-			t.autoRedirect, err = tun.NewAutoRedirect(tun.AutoRedirectOptions{
+			t.autoRedirect, err = newAutoRedirect(tun.AutoRedirectOptions{
 				TunOptions:             &t.tunOptions,
 				Context:                t.ctx,
 				Handler:                (*autoRedirectHandler)(t),
@@ -416,7 +426,6 @@ func (t *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 					t.logger.Warn("route_address_set: no destination IP CIDR rules found in rule-set: ", routeRuleSet.Name())
 				}
 				routeRuleSet.IncRef()
-				t.routeAddressSet = append(t.routeAddressSet, ipSets...)
 				callback := routeRuleSet.RegisterCallback(updateRoutes)
 				scope.Add(func() error {
 					routeRuleSet.UnregisterCallback(callback)
@@ -429,7 +438,6 @@ func (t *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 					t.logger.Warn("route_address_set: no destination IP CIDR rules found in rule-set: ", routeExcludeRuleSet.Name())
 				}
 				routeExcludeRuleSet.IncRef()
-				t.routeExcludeAddressSet = append(t.routeExcludeAddressSet, ipSets...)
 				callback := routeExcludeRuleSet.RegisterCallback(updateRoutes)
 				scope.Add(func() error {
 					routeExcludeRuleSet.UnregisterCallback(callback)
@@ -456,13 +464,7 @@ func (t *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		}
 		t.routeOptions = tunOptions
 		scope.Add(tunInterface.Close)
-		scope.Add(func() error {
-			// Routes set after the closing would stay behind.
-			t.routeAccess.Lock()
-			t.routeActive = false
-			t.routeAccess.Unlock()
-			return nil
-		})
+		scope.Add(t.stopRouteUpdates)
 		t.logger.Trace("creating stack")
 		t.tunIf = tunInterface
 		if t.platformInterface != nil {
@@ -519,23 +521,58 @@ func (t *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		}
 		if t.autoRedirect != nil {
 			scope.Add(t.autoRedirect.Close)
+			scope.Add(t.stopRouteUpdates)
 			monitor.Start("initialize auto-redirect")
-			err = t.autoRedirect.Start()
+			err = t.startAutoRedirect()
 			monitor.Finish()
 			if err != nil {
 				return E.Cause(err, "auto-redirect")
 			}
 		}
-		t.routeAddressSet = nil
-		t.routeExcludeAddressSet = nil
 	}
 	return nil
 }
 
-func (t *Inbound) updateRouteAddressSet(it adapter.RuleSet) {
+// stopRouteUpdates keeps the rule sets from changing the routes or the
+// firewall from now on: what is set after the closing would stay behind.
+func (t *Inbound) stopRouteUpdates() error {
+	t.routeAccess.Lock()
+	defer t.routeAccess.Unlock()
+	t.routeActive = false
+	return nil
+}
+
+// startAutoRedirect starts the firewall with the addresses the rule sets have
+// now: they may have changed since the interface opened.
+func (t *Inbound) startAutoRedirect() error {
+	t.routeAccess.Lock()
+	defer t.routeAccess.Unlock()
+	var err error
+	t.withRouteAddressSets(func() {
+		err = t.autoRedirect.Start()
+	})
+	t.routeActive = err == nil
+	return err
+}
+
+// updateRouteAddressSet gives the firewall the addresses of the rule sets
+// again after one changed. Rule sets change at the same time: one update
+// must not drop the addresses while another one writes them.
+func (t *Inbound) updateRouteAddressSet(adapter.RuleSet) {
+	t.routeAccess.Lock()
+	defer t.routeAccess.Unlock()
+	if !t.routeActive {
+		return
+	}
+	t.withRouteAddressSets(t.autoRedirect.UpdateRouteAddressSet)
+}
+
+// withRouteAddressSets runs action, which reads the addresses, while they are
+// extracted from the rule sets; callers hold routeAccess.
+func (t *Inbound) withRouteAddressSets(action func()) {
 	t.routeAddressSet = common.FlatMap(t.routeRuleSet, adapter.RuleSet.ExtractIPSet)
 	t.routeExcludeAddressSet = common.FlatMap(t.routeExcludeRuleSet, adapter.RuleSet.ExtractIPSet)
-	t.autoRedirect.UpdateRouteAddressSet()
+	action()
 	t.routeAddressSet = nil
 	t.routeExcludeAddressSet = nil
 }
